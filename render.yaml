@@ -1,0 +1,106 @@
+# Render Blueprint. This file lives at the repository root.
+# Add the secrets and managed-service URLs in the Render dashboard.
+services:
+  - type: web
+    name: pdf-rag-api
+    runtime: docker
+    rootDir: rag_queue
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_REGION
+        value: auto
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: GEMINI_CHAT_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_EMBEDDING_MODEL
+        value: models/gemini-embedding-001
+      - key: QDRANT_COLLECTION
+        value: pdf_chunks
+
+  - type: worker
+    name: pdf-rag-worker
+    runtime: docker
+    rootDir: rag_queue
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: rq worker rag_queue
+    envVars:
+      - key: GOOGLE_API_KEY
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: GOOGLE_API_KEY
+      - key: QDRANT_URL
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: QDRANT_URL
+      - key: QDRANT_API_KEY
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: QDRANT_API_KEY
+      - key: REDIS_URL
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: REDIS_URL
+      - key: DATABASE_URL
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: DATABASE_URL
+      - key: S3_ENDPOINT_URL
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: S3_ENDPOINT_URL
+      - key: S3_REGION
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: S3_REGION
+      - key: S3_BUCKET
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: S3_BUCKET
+      - key: S3_ACCESS_KEY_ID
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: S3_ACCESS_KEY_ID
+      - key: S3_SECRET_ACCESS_KEY
+        fromService:
+          name: pdf-rag-api
+          type: web
+          envVarKey: S3_SECRET_ACCESS_KEY
+      - key: GEMINI_CHAT_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_EMBEDDING_MODEL
+        value: models/gemini-embedding-001
+      - key: QDRANT_COLLECTION
+        value: pdf_chunks
