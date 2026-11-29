@@ -5,10 +5,21 @@ import { api } from './api'
 import {
   BrainCircuit, FileText, FileUp, Send, LogOut, Trash2,
   LoaderCircle, CheckCircle2, AlertCircle, Plus, Sparkles, Camera, X, Pencil, Menu,
-  Copy, Check, UploadCloud, ShieldCheck,
+  Copy, Check, UploadCloud, ShieldCheck, Mic, MicOff, Volume2, Square, Headphones, Play, Pause,
 } from 'lucide-react'
 
 const TOKEN_KEY = 'documind_access_token'
+
+function stripMarkdownForSpeech(md) {
+  return (md || '')
+    .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[.*?\]\(.*?\)/g, '')
+    .replace(/\[([^\]]+)\]\(.*?\)/g, '$1')
+    .replace(/[#>*_~|-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
 
 function UserAvatar({ user, size = 32 }) {
   const label = (user?.full_name || user?.email || 'U').trim()
@@ -106,7 +117,6 @@ function OtpBoxes({ value, onChange, disabled }) {
 }
 
 function AuthScreen({ onAuth }) {
-  // modes: 'login' | 'register' | 'verify' | 'forgot' | 'reset'
   const [mode, setMode] = useState('login')
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
@@ -475,7 +485,6 @@ function App() {
   const [profileOpen, setProfileOpen] = useState(false)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [documents, setDocuments] = useState([])
-  // Array of document_ids currently active in the chat session
   const [activeDocIds, setActiveDocIds] = useState([])
   const [messages, setMessages] = useState([])
   const [question, setQuestion] = useState('')
@@ -485,10 +494,34 @@ function App() {
   const [sending, setSending] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+
+  // Voice Input (STT) & Single-Message TTS states
+  const [listening, setListening] = useState(false)
+  const [speakingMsgId, setSpeakingMsgId] = useState(null)
+  const recognitionRef = useRef(null)
+
+  // Podcast Audio Overview states
+  const [podcastLoading, setPodcastLoading] = useState(false)
+  const [podcastDialogue, setPodcastDialogue] = useState([])
+  const [podcastOpen, setPodcastOpen] = useState(false)
+  const [podcastPlaying, setPodcastPlaying] = useState(false)
+  const [podcastTurnIndex, setPodcastTurnIndex] = useState(0)
+  const podcastActiveRef = useRef(false)
+
   const fileRef = useRef(null)
   const bottomRef = useRef(null)
 
+  const stopAllSpeech = useCallback(() => {
+    podcastActiveRef.current = false
+    setPodcastPlaying(false)
+    setSpeakingMsgId(null)
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel()
+    }
+  }, [])
+
   const logout = useCallback(() => {
+    stopAllSpeech()
     localStorage.removeItem(TOKEN_KEY)
     setToken(null)
     setUser(null)
@@ -497,9 +530,11 @@ function App() {
     setDocuments([])
     setActiveDocIds([])
     setMessages([])
+    setPodcastOpen(false)
+    setPodcastDialogue([])
     setError('')
     setNotice('')
-  }, [])
+  }, [stopAllSpeech])
 
   const loadDocuments = useCallback(async () => {
     if (!token) return
@@ -518,7 +553,6 @@ function App() {
     loadDocuments()
   }, [token, loadDocuments, logout])
 
-  // Poll while any document in the library is queued or processing
   useEffect(() => {
     if (!token || !documents.some(d => ['queued', 'processing'].includes(d.status))) return
     const timer = setInterval(loadDocuments, 2200)
@@ -529,6 +563,8 @@ function App() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
+  useEffect(() => () => stopAllSpeech(), [stopAllSpeech])
+
   async function loadHistory(documentId) {
     try {
       setMessages(await api(`/documents/${documentId}/history?limit=100&offset=0`, {}, token))
@@ -538,6 +574,9 @@ function App() {
   }
 
   async function selectSingleDocument(doc) {
+    stopAllSpeech()
+    setPodcastOpen(false)
+    setPodcastDialogue([])
     setActiveDocIds([doc.document_id])
     setMobileMenuOpen(false)
     setError('')
@@ -548,12 +587,10 @@ function App() {
 
   function toggleDocumentInChat(docId, e) {
     e.stopPropagation()
-    setActiveDocIds(prev => {
-      if (prev.includes(docId)) {
-        return prev.filter(id => id !== docId)
-      }
-      return [...prev, docId]
-    })
+    stopAllSpeech()
+    setPodcastOpen(false)
+    setPodcastDialogue([])
+    setActiveDocIds(prev => (prev.includes(docId) ? prev.filter(id => id !== docId) : [...prev, docId]))
   }
 
   async function uploadFiles(fileList) {
@@ -563,6 +600,9 @@ function App() {
       return
     }
 
+    stopAllSpeech()
+    setPodcastOpen(false)
+    setPodcastDialogue([])
     setUploading(true)
     setMobileMenuOpen(false)
     setError('')
@@ -590,7 +630,6 @@ function App() {
     if (fileRef.current) fileRef.current.value = ''
 
     if (newIds.length > 0) {
-      // Automatically activate all newly uploaded PDFs together in the chat session
       setActiveDocIds(newIds)
       setMessages([])
       setNotice(
@@ -623,10 +662,159 @@ function App() {
     }
   }
 
+  // Speech-to-Text (Microphone input)
+  function toggleVoiceInput() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRec) {
+      setError('Voice input is not supported in this browser. Try Chrome or Edge.')
+      return
+    }
+    if (listening) {
+      recognitionRef.current?.stop()
+      setListening(false)
+      return
+    }
+    setError('')
+    const recognition = new SpeechRec()
+    recognition.lang = 'en-US'
+    recognition.interimResults = true
+    recognition.continuous = false
+    const baseText = question.trim()
+
+    recognition.onstart = () => setListening(true)
+    recognition.onresult = event => {
+      let transcript = ''
+      for (let i = 0; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript
+      }
+      setQuestion(baseText ? `${baseText} ${transcript}` : transcript)
+    }
+    recognition.onerror = event => {
+      setListening(false)
+      if (event.error !== 'aborted') {
+        setError(`Microphone error: ${event.error}`)
+      }
+    }
+    recognition.onend = () => setListening(false)
+    recognitionRef.current = recognition
+    recognition.start()
+  }
+
+  // Text-to-Speech for a single assistant response
+  function toggleSpeakMessage(msg) {
+    if (!('speechSynthesis' in window)) {
+      setError('Text-to-speech is not supported in this browser.')
+      return
+    }
+    if (speakingMsgId === msg.id) {
+      stopAllSpeech()
+      return
+    }
+    stopAllSpeech()
+    const cleanText = stripMarkdownForSpeech(msg.content)
+    if (!cleanText) return
+
+    const utterance = new SpeechSynthesisUtterance(cleanText)
+    utterance.rate = 1.02
+    utterance.onend = () => setSpeakingMsgId(null)
+    utterance.onerror = () => setSpeakingMsgId(null)
+    setSpeakingMsgId(msg.id)
+    window.speechSynthesis.speak(utterance)
+  }
+
+  // Two-host Podcast playback helper
+  const playPodcastFrom = useCallback((dialogue, startIndex) => {
+    if (!('speechSynthesis' in window)) {
+      setError('Audio playback is not supported in this browser.')
+      return
+    }
+    window.speechSynthesis.cancel()
+    if (startIndex >= dialogue.length) {
+      podcastActiveRef.current = false
+      setPodcastPlaying(false)
+      setPodcastTurnIndex(0)
+      return
+    }
+
+    podcastActiveRef.current = true
+    setPodcastPlaying(true)
+    setPodcastTurnIndex(startIndex)
+
+    const voices = window.speechSynthesis.getVoices()
+    const enVoices = voices.filter(v => v.lang.toLowerCase().startsWith('en'))
+    const voiceAlex = enVoices[0] || voices[0] || null
+    const voiceMaya = enVoices[1] || enVoices[0] || voices[0] || null
+
+    const turn = dialogue[startIndex]
+    const utterance = new SpeechSynthesisUtterance(turn.text)
+    if (turn.speaker === 'Maya') {
+      if (voiceMaya) utterance.voice = voiceMaya
+      utterance.pitch = 1.12
+      utterance.rate = 1.04
+    } else {
+      if (voiceAlex) utterance.voice = voiceAlex
+      utterance.pitch = 0.94
+      utterance.rate = 1.0
+    }
+
+    utterance.onend = () => {
+      if (podcastActiveRef.current) {
+        playPodcastFrom(dialogue, startIndex + 1)
+      }
+    }
+    utterance.onerror = () => {
+      podcastActiveRef.current = false
+      setPodcastPlaying(false)
+    }
+    window.speechSynthesis.speak(utterance)
+  }, [])
+
+  async function handleGeneratePodcast() {
+    if (!activeDocIds.length || podcastLoading) return
+    stopAllSpeech()
+    setPodcastLoading(true)
+    setError('')
+    try {
+      const res = await api(
+        '/documents/podcast',
+        {
+          method: 'POST',
+          body: JSON.stringify({ document_ids: activeDocIds }),
+        },
+        token
+      )
+      const dialogue = res.dialogue || []
+      setPodcastDialogue(dialogue)
+      setPodcastOpen(true)
+      setPodcastTurnIndex(0)
+      if (dialogue.length) {
+        playPodcastFrom(dialogue, 0)
+      }
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setPodcastLoading(false)
+    }
+  }
+
+  function togglePodcastPlayPause() {
+    if (podcastPlaying) {
+      podcastActiveRef.current = false
+      setPodcastPlaying(false)
+      window.speechSynthesis?.cancel()
+    } else if (podcastDialogue.length) {
+      playPodcastFrom(podcastDialogue, podcastTurnIndex)
+    }
+  }
+
   async function sendQuestion(e) {
     e?.preventDefault()
     const query = question.trim()
     if (!query || !activeDocIds.length || sending) return
+    if (listening) {
+      recognitionRef.current?.stop()
+      setListening(false)
+    }
     setQuestion('')
     setSending(true)
     setError('')
@@ -724,6 +912,7 @@ function App() {
     : `${activeDocs.length} PDFs selected (${activeDocs[0]?.filename || ''} + ${activeDocs.length - 1} more)`
 
   const displayName = user?.full_name || user?.email?.split('@')[0] || 'Signed in'
+  const activeTurn = podcastDialogue[podcastTurnIndex]
 
   return (
     <div className="app-shell">
@@ -832,9 +1021,55 @@ function App() {
             </div>
           </div>
           <div className="topbar-right">
+            {allReady && (
+              <button
+                type="button"
+                className="podcast-trigger-btn"
+                onClick={handleGeneratePodcast}
+                disabled={podcastLoading}
+                title="Listen to a 2-minute AI podcast overview"
+              >
+                {podcastLoading ? <LoaderCircle className="spin" size={15} /> : <Headphones size={15} />}
+                <span>{podcastLoading ? 'Generating…' : 'Audio Overview'}</span>
+              </button>
+            )}
             <span className="secure-label"><span /> <b className="secure-text">Private workspace</b></span>
           </div>
         </header>
+
+        {podcastOpen && podcastDialogue.length > 0 && (
+          <div className="podcast-bar">
+            <button
+              type="button"
+              className="podcast-play-btn"
+              onClick={togglePodcastPlayPause}
+              aria-label={podcastPlaying ? 'Pause podcast' : 'Play podcast'}
+            >
+              {podcastPlaying ? <Pause size={16} /> : <Play size={16} />}
+            </button>
+            <div className="podcast-info">
+              <div className="podcast-meta">
+                <span className="podcast-badge">AI AUDIO PODCAST</span>
+                <span className="podcast-speaker">{activeTurn?.speaker || 'Alex'}</span>
+                <span className="podcast-step">
+                  {podcastTurnIndex + 1} / {podcastDialogue.length}
+                </span>
+              </div>
+              <div className="podcast-caption">{activeTurn?.text}</div>
+            </div>
+            <button
+              type="button"
+              className="podcast-close-btn"
+              onClick={() => {
+                stopAllSpeech()
+                setPodcastOpen(false)
+              }}
+              aria-label="Close audio player"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
 
         {(notice || error) && (
           <div className={`notice ${error ? 'notice-error' : ''}`}>
@@ -854,7 +1089,7 @@ function App() {
             <div className="welcome-icon"><Sparkles size={27} /></div>
             <p className="eyebrow">UNLIMITED MULTI-PDF INTELLIGENCE</p>
             <h1>Upload multiple PDFs.<br /><em>Ask anything together.</em></h1>
-            <p className="welcome-copy">Select or drop as many research papers, reports, or notes as you want at once. DocuMind indexes them together and answers across all files.</p>
+            <p className="welcome-copy">Select or drop as many research papers, reports, or notes as you want at once. DocuMind indexes them together, answers by text or voice, and creates audio podcast overviews.</p>
 
             <div className="dropzone" onClick={() => fileRef.current?.click()}>
               <UploadCloud size={26} />
@@ -867,8 +1102,8 @@ function App() {
 
             <div className="feature-row">
               <span><CheckCircle2 size={15} /> Multi-PDF cross-search</span>
+              <span><CheckCircle2 size={15} /> Voice Q&amp;A &amp; Audio Podcast</span>
               <span><CheckCircle2 size={15} /> File &amp; page citations</span>
-              <span><CheckCircle2 size={15} /> Private documents</span>
             </div>
           </section>
         ) : !allReady ? (
@@ -907,8 +1142,8 @@ function App() {
                   <h2>{activeDocs.length > 1 ? `All ${activeDocs.length} documents are ready.` : 'Your document is ready.'}</h2>
                   <p>
                     {activeDocs.length > 1
-                      ? 'Ask a question across all selected PDFs at once. Answers cite the exact filename and page number.'
-                      : 'Ask a question about the PDF. Answers include source page references when available.'}
+                      ? 'Ask by typing or using the microphone, or click Audio Overview above to listen to a 2-host podcast summary.'
+                      : 'Ask a question by typing or voice, or click Audio Overview above to listen to a summary.'}
                   </p>
                   <div className="suggestions">
                     <button onClick={() => setQuestion(activeDocs.length > 1 ? 'Summarize and compare the key points across all uploaded PDFs.' : 'Summarize this document in simple language.')}>
@@ -936,14 +1171,24 @@ function App() {
                             {msg.streaming && <span className="typing">Thinking…</span>}
                           </div>
                           {msg.role === 'assistant' && !msg.streaming && msg.content && (
-                            <button
-                              type="button"
-                              className="copy-btn"
-                              onClick={() => copyAnswer(msg.id, msg.content)}
-                              title="Copy response"
-                            >
-                              {copiedId === msg.id ? <><Check size={13} /> Copied</> : <><Copy size={13} /> Copy</>}
-                            </button>
+                            <div className="message-actions">
+                              <button
+                                type="button"
+                                className={`copy-btn ${speakingMsgId === msg.id ? 'speaking' : ''}`}
+                                onClick={() => toggleSpeakMessage(msg)}
+                                title={speakingMsgId === msg.id ? 'Stop reading' : 'Listen to response'}
+                              >
+                                {speakingMsgId === msg.id ? <><Square size={12} /> Stop</> : <><Volume2 size={13} /> Listen</>}
+                              </button>
+                              <button
+                                type="button"
+                                className="copy-btn"
+                                onClick={() => copyAnswer(msg.id, msg.content)}
+                                title="Copy response"
+                              >
+                                {copiedId === msg.id ? <><Check size={13} /> Copied</> : <><Copy size={13} /> Copy</>}
+                              </button>
+                            </div>
                           )}
                         </div>
 
@@ -987,10 +1232,20 @@ function App() {
                 value={question}
                 onChange={e => setQuestion(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendQuestion() } }}
-                placeholder={activeDocs.length > 1 ? `Ask anything across all ${activeDocs.length} PDFs…` : 'Ask anything about this PDF…'}
+                placeholder={listening ? 'Listening… speak your question' : activeDocs.length > 1 ? `Ask anything across all ${activeDocs.length} PDFs…` : 'Ask anything about this PDF…'}
                 rows={1}
                 disabled={sending}
               />
+              <button
+                type="button"
+                className={`mic-button ${listening ? 'recording' : ''}`}
+                onClick={toggleVoiceInput}
+                disabled={sending}
+                title={listening ? 'Stop listening' : 'Ask with voice'}
+                aria-label="Voice input"
+              >
+                {listening ? <MicOff size={17} /> : <Mic size={17} />}
+              </button>
               <button className="send-button" disabled={!question.trim() || sending} aria-label="Send question">
                 {sending ? <LoaderCircle className="spin" size={18} /> : <Send size={18} />}
               </button>

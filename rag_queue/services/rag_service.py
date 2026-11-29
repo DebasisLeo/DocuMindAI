@@ -1,8 +1,10 @@
+import json
 import uuid
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
@@ -78,7 +80,6 @@ def index_pdf(
     def embed_batch(batch):
         return _with_retries(lambda: embeddings.embed_documents([c.page_content for c in batch]))
 
-    # Embed up to 3 batches concurrently to cut network wait time
     with ThreadPoolExecutor(max_workers=3) as pool:
         for batch, vectors in zip(batches, pool.map(embed_batch, batches)):
             if not collection_ready:
@@ -107,6 +108,7 @@ def retrieve_context(
     document_ids: str | list[str],
     owner_id: str,
     history: list[dict[str, str]] | None = None,
+    custom_limit: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     client = get_qdrant_client()
     if not client.collection_exists(settings.qdrant_collection):
@@ -127,8 +129,7 @@ def retrieve_context(
         else models.FieldCondition(key="document_id", match=models.MatchAny(any=doc_id_list))
     )
 
-    # Retrieve more chunks when querying across multiple PDFs so every file is well-represented
-    search_limit = settings.retrieval_k if len(doc_id_list) == 1 else max(settings.retrieval_k * 2, 10)
+    search_limit = custom_limit or (settings.retrieval_k if len(doc_id_list) == 1 else max(settings.retrieval_k * 2, 10))
 
     result = client.query_points(
         collection_name=settings.qdrant_collection,
@@ -212,6 +213,49 @@ def stream_answer_question(
         if content:
             yield {"type": "token", "content": str(content)}
     yield {"type": "done"}
+
+
+def generate_podcast_script(document_ids: list[str], owner_id: str) -> list[dict[str, str]]:
+    """Generate a natural two-host conversational audio summary script from selected PDFs."""
+    _, context = retrieve_context(
+        query="Main overview, core ideas, key findings, arguments, and conclusions of these documents",
+        document_ids=document_ids,
+        owner_id=owner_id,
+        custom_limit=12,
+    )
+    if not context:
+        raise ValueError("No readable context found to generate an audio overview.")
+
+    prompt = (
+        "Create an engaging, natural 2-minute podcast dialogue between two hosts named Alex and Maya "
+        "discussing the key insights, findings, and takeaways from the provided PDF excerpts.\n"
+        "Rules:\n"
+        "- Return ONLY a valid JSON array of objects, with no markdown fences or extra text.\n"
+        "- Each object must have exactly two keys: \"speaker\" (\"Alex\" or \"Maya\") and \"text\" (1 to 3 concise, conversational spoken sentences without markdown symbols, bullet points, or asterisks).\n"
+        "- Generate 8 to 12 dialogue turns total.\n"
+        "- Base all facts strictly on the provided PDF context.\n\n"
+        "PDF CONTEXT:\n" + "\n\n".join(context)
+    )
+    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.4)
+    response = llm.invoke([("human", prompt)])
+    raw = response.content
+    if isinstance(raw, list):
+        raw = "".join(str(item.get("text", item)) if isinstance(item, dict) else str(item) for item in raw)
+    cleaned = str(raw).strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+
+    turns = json.loads(cleaned)
+    dialogue = []
+    for item in turns:
+        if isinstance(item, dict) and item.get("text"):
+            speaker = "Maya" if str(item.get("speaker", "")).strip().lower() == "maya" else "Alex"
+            dialogue.append({"speaker": speaker, "text": str(item["text"]).strip()})
+    if not dialogue:
+        raise ValueError("Could not parse podcast dialogue from model response.")
+    return dialogue
 
 
 def delete_document_vectors(document_id: str, owner_id: str) -> None:

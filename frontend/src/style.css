@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+@import url('[https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap](https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap)');
 
 :root {
   font-family: 'DM Sans', sans-serif;
@@ -357,6 +357,13 @@ button {
   flex: 1;
 }
 
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+}
+
 .topbar-title-wrap {
   min-width: 0;
   flex: 1;
@@ -377,6 +384,111 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.podcast-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 13px;
+  border-radius: 20px;
+  border: 1px solid #4d3c7d;
+  background: linear-gradient(135deg, #272047, #1a2236);
+  color: #d7c7ff;
+  font-size: 12px;
+  font-weight: 600;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.podcast-trigger-btn:hover:not(:disabled) {
+  border-color: #9778eb;
+  transform: translateY(-1px);
+}
+
+.podcast-trigger-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+/* Audio Podcast Player Bar */
+.podcast-bar {
+  margin: 12px 36px 0;
+  padding: 12px 16px;
+  border-radius: 14px;
+  border: 1px solid #483975;
+  background: linear-gradient(95deg, #211b3b, #162033);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+}
+
+.podcast-play-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 0;
+  background: #8059df;
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.podcast-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.podcast-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.podcast-badge {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  padding: 2px 7px;
+  border-radius: 20px;
+  background: rgba(167, 139, 250, 0.18);
+  color: #c7b4ff;
+}
+
+.podcast-speaker {
+  font-size: 12px;
+  font-weight: 700;
+  color: #56cda2;
+}
+
+.podcast-step {
+  font-size: 11px;
+  color: #8b99b0;
+}
+
+.podcast-caption {
+  font-size: 13px;
+  color: #e4eaf7;
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.podcast-close-btn {
+  background: none;
+  border: 0;
+  color: #8b99b0;
+  padding: 4px;
+  flex-shrink: 0;
+}
+
+.podcast-close-btn:hover {
+  color: #ffffff;
 }
 
 .secure-label {
@@ -715,6 +827,12 @@ button {
   color: #c5cfe0;
 }
 
+.message-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .copy-btn {
   display: inline-flex;
   align-items: center;
@@ -728,9 +846,14 @@ button {
   transition: color 0.15s ease, border-color 0.15s ease;
 }
 
-.copy-btn:hover {
+.copy-btn:hover,
+.copy-btn.speaking {
   color: #ffffff;
   border-color: #7c5fd1;
+}
+
+.copy-btn.speaking {
+  background: rgba(124, 95, 209, 0.22);
 }
 
 .typing {
@@ -873,7 +996,7 @@ button {
   border: 1px solid #3a4660;
   background: #151f30;
   border-radius: 15px;
-  padding: 13px 55px 26px 16px;
+  padding: 13px 96px 26px 16px;
   box-shadow: 0 12px 40px #0003;
 }
 
@@ -899,6 +1022,33 @@ button {
   color: #718099;
 }
 
+.mic-button {
+  position: absolute;
+  right: 54px;
+  top: 10px;
+  width: 36px;
+  height: 36px;
+  border: 1px solid #33415c;
+  border-radius: 10px;
+  background: #1c273d;
+  color: #b7c4db;
+  display: grid;
+  place-items: center;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.mic-button:hover:not(:disabled) {
+  color: #ffffff;
+  border-color: #7c5fd1;
+}
+
+.mic-button.recording {
+  background: #7b2638;
+  border-color: #ef6b83;
+  color: #ffffff;
+  animation: pulse 1.1s infinite;
+}
+
 .send-button {
   position: absolute;
   right: 12px;
@@ -922,7 +1072,7 @@ button {
   position: absolute;
   left: 16px;
   bottom: 8px;
-  right: 54px;
+  right: 96px;
   color: #6f7d94;
   font-size: 9px;
   overflow: hidden;
@@ -1256,6 +1406,11 @@ button {
     display: none;
   }
 
+  .podcast-trigger-btn span {
+    display: none;
+  }
+
+  .podcast-bar,
   .notice {
     margin: 12px 16px 0;
   }
@@ -1289,7 +1444,7 @@ button {
   .composer {
     width: calc(100% - 24px);
     margin: 8px auto 12px;
-    padding: 11px 50px 24px 13px;
+    padding: 11px 92px 24px 13px;
   }
 
   .composer textarea {
