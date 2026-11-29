@@ -6,6 +6,7 @@ import {
   BrainCircuit, FileText, FileUp, Send, LogOut, Trash2,
   LoaderCircle, CheckCircle2, AlertCircle, Plus, Sparkles, Camera, X, Pencil, Menu,
   Copy, Check, UploadCloud, ShieldCheck, Mic, MicOff, Volume2, Square, Headphones, Play, Pause,
+  PanelRight,
 } from 'lucide-react'
 
 const TOKEN_KEY = 'documind_access_token'
@@ -495,10 +496,11 @@ function App() {
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
 
-  // Voice Input (STT) & Single-Message TTS states
+  // Voice Input (MediaRecorder + Gemini Transcribe) & Single-Message TTS states
   const [listening, setListening] = useState(false)
   const [speakingMsgId, setSpeakingMsgId] = useState(null)
-  const recognitionRef = useRef(null)
+  const mediaRecorderRef = useRef(null)
+  const audioChunksRef = useRef([])
 
   // Podcast Audio Overview states
   const [podcastLoading, setPodcastLoading] = useState(false)
@@ -507,6 +509,13 @@ function App() {
   const [podcastPlaying, setPodcastPlaying] = useState(false)
   const [podcastTurnIndex, setPodcastTurnIndex] = useState(0)
   const podcastActiveRef = useRef(false)
+
+  // Split-Screen PDF Viewer states
+  const [viewerOpen, setViewerOpen] = useState(false)
+  const [viewerDocId, setViewerDocId] = useState(null)
+  const [viewerPage, setViewerPage] = useState(1)
+  const [viewerBlobUrl, setViewerBlobUrl] = useState('')
+  const [viewerLoading, setViewerLoading] = useState(false)
 
   const fileRef = useRef(null)
   const bottomRef = useRef(null)
@@ -532,6 +541,12 @@ function App() {
     setMessages([])
     setPodcastOpen(false)
     setPodcastDialogue([])
+    setViewerOpen(false)
+    setViewerBlobUrl(prev => {
+      if (prev) URL.revokeObjectURL(prev)
+      return ''
+    })
+    setViewerDocId(null)
     setError('')
     setNotice('')
   }, [stopAllSpeech])
@@ -565,6 +580,41 @@ function App() {
 
   useEffect(() => () => stopAllSpeech(), [stopAllSpeech])
 
+  const openPdfAtPage = useCallback(async (docId, page = 1) => {
+    const targetDocId = docId || activeDocIds[0]
+    if (!targetDocId) return
+    setViewerOpen(true)
+    setViewerPage(Number(page) || 1)
+
+    if (viewerDocId === targetDocId && viewerBlobUrl) {
+      return
+    }
+
+    setViewerLoading(true)
+    try {
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
+      const res = await fetch(`${baseUrl}/documents/${targetDocId}/file`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}))
+        throw new Error(errData.detail || 'Could not load PDF preview.')
+      }
+      const blob = await res.blob()
+      const nextUrl = URL.createObjectURL(blob)
+      setViewerBlobUrl(prev => {
+        if (prev) URL.revokeObjectURL(prev)
+        return nextUrl
+      })
+      setViewerDocId(targetDocId)
+    } catch (err) {
+      setError(err.message)
+      setViewerOpen(false)
+    } finally {
+      setViewerLoading(false)
+    }
+  }, [activeDocIds, token, viewerBlobUrl, viewerDocId])
+
   async function loadHistory(documentId) {
     try {
       setMessages(await api(`/documents/${documentId}/history?limit=100&offset=0`, {}, token))
@@ -577,6 +627,8 @@ function App() {
     stopAllSpeech()
     setPodcastOpen(false)
     setPodcastDialogue([])
+    setViewerOpen(false)
+    setViewerDocId(null)
     setActiveDocIds([doc.document_id])
     setMobileMenuOpen(false)
     setError('')
@@ -603,6 +655,8 @@ function App() {
     stopAllSpeech()
     setPodcastOpen(false)
     setPodcastDialogue([])
+    setViewerOpen(false)
+    setViewerDocId(null)
     setUploading(true)
     setMobileMenuOpen(false)
     setError('')
@@ -634,7 +688,7 @@ function App() {
       setMessages([])
       setNotice(
         newIds.length === 1
-          ? 'PDF uploaded. Indexing in background…'
+          ? 'PDF uploaded. Indexing (with automatic OCR for scanned pages)…'
           : `${newIds.length} PDFs uploaded together. Indexing in background…`
       )
     } else {
@@ -662,45 +716,55 @@ function App() {
     }
   }
 
-  // Speech-to-Text (Microphone input)
-  function toggleVoiceInput() {
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
-    if (!SpeechRec) {
-      setError('Voice input is not supported in this browser. Try Chrome or Edge.')
+  // Reliable Voice Input via MediaRecorder + Backend Gemini Transcription
+  async function toggleVoiceInput() {
+    if (listening) {
+      mediaRecorderRef.current?.stop()
+      setListening(false)
       return
     }
-    if (listening) {
-      recognitionRef.current?.stop()
-      setListening(false)
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError('Microphone access is not supported in this browser.')
       return
     }
     setError('')
-    const recognition = new SpeechRec()
-    recognition.lang = 'en-US'
-    recognition.interimResults = true
-    recognition.continuous = false
-    const baseText = question.trim()
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const recorder = new MediaRecorder(stream)
+      audioChunksRef.current = []
 
-    recognition.onstart = () => setListening(true)
-    recognition.onresult = event => {
-      let transcript = ''
-      for (let i = 0; i < event.results.length; i++) {
-        transcript += event.results[i][0].transcript
+      recorder.ondataavailable = e => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data)
       }
-      setQuestion(baseText ? `${baseText} ${transcript}` : transcript)
-    }
-    recognition.onerror = event => {
-      setListening(false)
-      if (event.error !== 'aborted') {
-        setError(`Microphone error: ${event.error}`)
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach(track => track.stop())
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' })
+        if (!blob.size) return
+
+        setNotice('Transcribing voice…')
+        try {
+          const form = new FormData()
+          form.append('file', blob, 'voice.webm')
+          const res = await api('/audio/transcribe', { method: 'POST', body: form }, token)
+          if (res.text) {
+            setQuestion(prev => (prev.trim() ? `${prev.trim()} ${res.text}` : res.text))
+          }
+          setNotice('')
+        } catch (err) {
+          setNotice('')
+          setError(err.message)
+        }
       }
+
+      mediaRecorderRef.current = recorder
+      recorder.start()
+      setListening(true)
+    } catch {
+      setError('Microphone permission denied or no microphone found.')
     }
-    recognition.onend = () => setListening(false)
-    recognitionRef.current = recognition
-    recognition.start()
   }
 
-  // Text-to-Speech for a single assistant response
   function toggleSpeakMessage(msg) {
     if (!('speechSynthesis' in window)) {
       setError('Text-to-speech is not supported in this browser.')
@@ -722,7 +786,6 @@ function App() {
     window.speechSynthesis.speak(utterance)
   }
 
-  // Two-host Podcast playback helper
   const playPodcastFrom = useCallback((dialogue, startIndex) => {
     if (!('speechSynthesis' in window)) {
       setError('Audio playback is not supported in this browser.')
@@ -812,7 +875,7 @@ function App() {
     const query = question.trim()
     if (!query || !activeDocIds.length || sending) return
     if (listening) {
-      recognitionRef.current?.stop()
+      mediaRecorderRef.current?.stop()
       setListening(false)
     }
     setQuestion('')
@@ -877,6 +940,10 @@ function App() {
     try {
       await api(`/documents/${doc.document_id}`, { method: 'DELETE' }, token)
       setActiveDocIds(prev => prev.filter(id => id !== doc.document_id))
+      if (viewerDocId === doc.document_id) {
+        setViewerOpen(false)
+        setViewerDocId(null)
+      }
       if (activeDocIds.length === 1 && activeDocIds[0] === doc.document_id) {
         setMessages([])
       }
@@ -978,7 +1045,7 @@ function App() {
               </div>
             )
           })}
-          {!documents.length && <p className="empty-library">Upload one or multiple PDFs at once to start chatting.</p>}
+          {!documents.length && <p className="empty-library">Upload one or multiple PDFs (including scanned PDFs) to start chatting.</p>}
         </div>
 
         <div className="sidebar-bottom">
@@ -1022,16 +1089,27 @@ function App() {
           </div>
           <div className="topbar-right">
             {allReady && (
-              <button
-                type="button"
-                className="podcast-trigger-btn"
-                onClick={handleGeneratePodcast}
-                disabled={podcastLoading}
-                title="Listen to a 2-minute AI podcast overview"
-              >
-                {podcastLoading ? <LoaderCircle className="spin" size={15} /> : <Headphones size={15} />}
-                <span>{podcastLoading ? 'Generating…' : 'Audio Overview'}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  className={`podcast-trigger-btn ${viewerOpen ? 'active' : ''}`}
+                  onClick={() => (viewerOpen ? setViewerOpen(false) : openPdfAtPage(activeDocIds[0], 1))}
+                  title="Toggle Split-Screen PDF Viewer"
+                >
+                  <PanelRight size={15} />
+                  <span>{viewerOpen ? 'Hide PDF' : 'View PDF'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="podcast-trigger-btn"
+                  onClick={handleGeneratePodcast}
+                  disabled={podcastLoading}
+                  title="Listen to a 2-minute AI podcast overview"
+                >
+                  {podcastLoading ? <LoaderCircle className="spin" size={15} /> : <Headphones size={15} />}
+                  <span>{podcastLoading ? 'Generating…' : 'Audio Overview'}</span>
+                </button>
+              </>
             )}
             <span className="secure-label"><span /> <b className="secure-text">Private workspace</b></span>
           </div>
@@ -1087,23 +1165,23 @@ function App() {
             onDrop={handleDrop}
           >
             <div className="welcome-icon"><Sparkles size={27} /></div>
-            <p className="eyebrow">UNLIMITED MULTI-PDF INTELLIGENCE</p>
-            <h1>Upload multiple PDFs.<br /><em>Ask anything together.</em></h1>
-            <p className="welcome-copy">Select or drop as many research papers, reports, or notes as you want at once. DocuMind indexes them together, answers by text or voice, and creates audio podcast overviews.</p>
+            <p className="eyebrow">UNLIMITED MULTI-PDF &amp; OCR INTELLIGENCE</p>
+            <h1>Upload any PDF.<br /><em>Ask anything together.</em></h1>
+            <p className="welcome-copy">Select or drop multiple digital or scanned PDFs at once. DocuMind runs automatic Vision OCR, opens side-by-side citations, and answers by text or voice.</p>
 
             <div className="dropzone" onClick={() => fileRef.current?.click()}>
               <UploadCloud size={26} />
               <div className="dropzone-title">{dragging ? 'Drop your PDFs here' : 'Drag & drop multiple PDFs here, or browse'}</div>
-              <div className="dropzone-sub">Select 1 or many PDFs at once (up to 25 MB each)</div>
+              <div className="dropzone-sub">Supports multi-PDF &amp; scanned image PDFs (up to 25 MB each)</div>
               <button type="button" className="primary upload-cta" disabled={uploading}>
                 <FileUp size={17} />{uploading ? 'Uploading…' : 'Choose PDF files'}
               </button>
             </div>
 
             <div className="feature-row">
-              <span><CheckCircle2 size={15} /> Multi-PDF cross-search</span>
+              <span><CheckCircle2 size={15} /> Scanned PDF Vision OCR</span>
+              <span><CheckCircle2 size={15} /> Split-Screen PDF Citations</span>
               <span><CheckCircle2 size={15} /> Voice Q&amp;A &amp; Audio Podcast</span>
-              <span><CheckCircle2 size={15} /> File &amp; page citations</span>
             </div>
           </section>
         ) : !allReady ? (
@@ -1113,7 +1191,7 @@ function App() {
             <p>
               {anyFailed
                 ? (failedDoc?.error || 'One of the PDFs failed to index. Delete the failed file or re-upload.')
-                : `Indexed ${completedCount} of ${activeDocs.length} PDFs. You can chat across all of them as soon as processing finishes.`}
+                : `Indexed ${completedCount} of ${activeDocs.length} PDFs (running OCR automatically if scanned). You can chat as soon as processing finishes.`}
             </p>
             <div className="progress-track">
               <span
@@ -1128,130 +1206,189 @@ function App() {
             </span>
           </section>
         ) : (
-          <>
-            <section className="chat-area">
-              {!messages.length ? (
-                <div className="chat-empty">
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', justifyContent: 'center' }}>
-                    {activeDocs.map(d => (
-                      <div className="doc-badge" key={d.document_id}>
-                        <FileText size={15} /><span>{d.filename}</span>
-                      </div>
-                    ))}
+          <div className={`workspace-split ${viewerOpen ? 'with-viewer' : ''}`}>
+            <div className="chat-column">
+              <section className="chat-area">
+                {!messages.length ? (
+                  <div className="chat-empty">
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', justifyContent: 'center' }}>
+                      {activeDocs.map(d => (
+                        <button
+                          type="button"
+                          className="doc-badge clickable"
+                          key={d.document_id}
+                          onClick={() => openPdfAtPage(d.document_id, 1)}
+                          title="Click to preview PDF"
+                        >
+                          <FileText size={15} /><span>{d.filename}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <h2>{activeDocs.length > 1 ? `All ${activeDocs.length} documents are ready.` : 'Your document is ready.'}</h2>
+                    <p>
+                      Ask by typing or voice. Click any cited page chip to jump directly to that page in the Split-Screen PDF Viewer.
+                    </p>
+                    <div className="suggestions">
+                      <button onClick={() => setQuestion(activeDocs.length > 1 ? 'Summarize and compare the key points across all uploaded PDFs.' : 'Summarize this document in simple language.')}>
+                        {activeDocs.length > 1 ? 'Summarize & compare all PDFs' : 'Summarize this document'}
+                      </button>
+                      <button onClick={() => setQuestion('What are the most important findings across these documents?')}>
+                        Key findings
+                      </button>
+                      <button onClick={() => setQuestion('List the main concepts and which document covers each.')}>
+                        Concepts by document
+                      </button>
+                    </div>
                   </div>
-                  <h2>{activeDocs.length > 1 ? `All ${activeDocs.length} documents are ready.` : 'Your document is ready.'}</h2>
-                  <p>
-                    {activeDocs.length > 1
-                      ? 'Ask by typing or using the microphone, or click Audio Overview above to listen to a 2-host podcast summary.'
-                      : 'Ask a question by typing or voice, or click Audio Overview above to listen to a summary.'}
-                  </p>
-                  <div className="suggestions">
-                    <button onClick={() => setQuestion(activeDocs.length > 1 ? 'Summarize and compare the key points across all uploaded PDFs.' : 'Summarize this document in simple language.')}>
-                      {activeDocs.length > 1 ? 'Summarize & compare all PDFs' : 'Summarize this document'}
-                    </button>
-                    <button onClick={() => setQuestion('What are the most important findings across these documents?')}>
-                      Key findings
-                    </button>
-                    <button onClick={() => setQuestion('List the main concepts and which document covers each.')}>
-                      Concepts by document
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="messages">
-                  {messages.map(msg => (
-                    <article key={msg.id} className={`message ${msg.role}`}>
-                      <div className="message-avatar">
-                        {msg.role === 'assistant' ? <BrainCircuit size={17} /> : <UserAvatar user={user} size={28} />}
-                      </div>
-                      <div className="message-body">
-                        <div className="message-header">
-                          <div className="message-author">
-                            {msg.role === 'assistant' ? 'DocuMind' : displayName}{' '}
-                            {msg.streaming && <span className="typing">Thinking…</span>}
+                ) : (
+                  <div className="messages">
+                    {messages.map(msg => (
+                      <article key={msg.id} className={`message ${msg.role}`}>
+                        <div className="message-avatar">
+                          {msg.role === 'assistant' ? <BrainCircuit size={17} /> : <UserAvatar user={user} size={28} />}
+                        </div>
+                        <div className="message-body">
+                          <div className="message-header">
+                            <div className="message-author">
+                              {msg.role === 'assistant' ? 'DocuMind' : displayName}{' '}
+                              {msg.streaming && <span className="typing">Thinking…</span>}
+                            </div>
+                            {msg.role === 'assistant' && !msg.streaming && msg.content && (
+                              <div className="message-actions">
+                                <button
+                                  type="button"
+                                  className={`copy-btn ${speakingMsgId === msg.id ? 'speaking' : ''}`}
+                                  onClick={() => toggleSpeakMessage(msg)}
+                                  title={speakingMsgId === msg.id ? 'Stop reading' : 'Listen to response'}
+                                >
+                                  {speakingMsgId === msg.id ? <><Square size={12} /> Stop</> : <><Volume2 size={13} /> Listen</>}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="copy-btn"
+                                  onClick={() => copyAnswer(msg.id, msg.content)}
+                                  title="Copy response"
+                                >
+                                  {copiedId === msg.id ? <><Check size={13} /> Copied</> : <><Copy size={13} /> Copy</>}
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          {msg.role === 'assistant' && !msg.streaming && msg.content && (
-                            <div className="message-actions">
-                              <button
-                                type="button"
-                                className={`copy-btn ${speakingMsgId === msg.id ? 'speaking' : ''}`}
-                                onClick={() => toggleSpeakMessage(msg)}
-                                title={speakingMsgId === msg.id ? 'Stop reading' : 'Listen to response'}
-                              >
-                                {speakingMsgId === msg.id ? <><Square size={12} /> Stop</> : <><Volume2 size={13} /> Listen</>}
-                              </button>
-                              <button
-                                type="button"
-                                className="copy-btn"
-                                onClick={() => copyAnswer(msg.id, msg.content)}
-                                title="Copy response"
-                              >
-                                {copiedId === msg.id ? <><Check size={13} /> Copied</> : <><Copy size={13} /> Copy</>}
-                              </button>
+
+                          <div className="message-content">
+                            {msg.role === 'assistant' ? (
+                              msg.content ? (
+                                <div className="markdown-body">
+                                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                                </div>
+                              ) : (
+                                msg.streaming ? <span className="dots">● ● ●</span> : ''
+                              )
+                            ) : (
+                              msg.content
+                            )}
+                          </div>
+
+                          {msg.sources?.length > 0 && (
+                            <div className="sources">
+                              <span className="source-title">SOURCES</span>
+                              {msg.sources.map((s, i) => {
+                                const matchedDoc = activeDocs.find(d => d.filename === s.filename) || activeDocs[0]
+                                const targetId = s.document_id || matchedDoc?.document_id
+                                return (
+                                  <button
+                                    type="button"
+                                    className="source-chip clickable"
+                                    key={`${s.chunk_id || i}-${s.filename || ''}-${s.page}`}
+                                    onClick={() => openPdfAtPage(targetId, s.page)}
+                                    title={`Jump to ${s.filename || 'PDF'} · Page ${s.page}`}
+                                  >
+                                    <FileText size={12} /> {activeDocs.length > 1 && s.filename ? `${s.filename} · ` : ''}Page {s.page}
+                                  </button>
+                                )
+                              })}
                             </div>
                           )}
                         </div>
+                      </article>
+                    ))}
+                    <div ref={bottomRef} />
+                  </div>
+                )}
+              </section>
 
-                        <div className="message-content">
-                          {msg.role === 'assistant' ? (
-                            msg.content ? (
-                              <div className="markdown-body">
-                                <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
-                              </div>
-                            ) : (
-                              msg.streaming ? <span className="dots">● ● ●</span> : ''
-                            )
-                          ) : (
-                            msg.content
-                          )}
-                        </div>
+              <form className="composer" onSubmit={sendQuestion}>
+                <textarea
+                  value={question}
+                  onChange={e => setQuestion(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendQuestion() } }}
+                  placeholder={listening ? 'Recording voice… click mic to transcribe' : activeDocs.length > 1 ? `Ask anything across all ${activeDocs.length} PDFs…` : 'Ask anything about this PDF…'}
+                  rows={1}
+                  disabled={sending}
+                />
+                <button
+                  type="button"
+                  className={`mic-button ${listening ? 'recording' : ''}`}
+                  onClick={toggleVoiceInput}
+                  disabled={sending}
+                  title={listening ? 'Stop recording & transcribe' : 'Ask with voice'}
+                  aria-label="Voice input"
+                >
+                  {listening ? <MicOff size={17} /> : <Mic size={17} />}
+                </button>
+                <button className="send-button" disabled={!question.trim() || sending} aria-label="Send question">
+                  {sending ? <LoaderCircle className="spin" size={18} /> : <Send size={18} />}
+                </button>
+                <div className="composer-hint">AI can make mistakes. Click any source badge to verify in the PDF viewer.</div>
+              </form>
+            </div>
 
-                        {msg.sources?.length > 0 && (
-                          <div className="sources">
-                            <span className="source-title">SOURCES</span>
-                            {msg.sources.map((s, i) => (
-                              <span
-                                className="source-chip"
-                                key={`${s.chunk_id || i}-${s.filename || ''}-${s.page}`}
-                                title={s.snippet || `${s.filename || 'PDF'} · Page ${s.page}`}
-                              >
-                                <FileText size={12} /> {activeDocs.length > 1 && s.filename ? `${s.filename} · ` : ''}Page {s.page}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </article>
-                  ))}
-                  <div ref={bottomRef} />
+            {viewerOpen && (
+              <aside className="pdf-viewer-pane">
+                <div className="pdf-viewer-header">
+                  <div className="pdf-viewer-title">
+                    <FileText size={15} />
+                    <span>
+                      {documents.find(d => d.document_id === viewerDocId)?.filename || 'Document Preview'} · Page {viewerPage}
+                    </span>
+                  </div>
+                  {activeDocs.length > 1 && (
+                    <select
+                      className="pdf-switcher"
+                      value={viewerDocId || ''}
+                      onChange={e => openPdfAtPage(e.target.value, 1)}
+                    >
+                      {activeDocs.map(d => (
+                        <option key={d.document_id} value={d.document_id}>{d.filename}</option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    className="podcast-close-btn"
+                    onClick={() => setViewerOpen(false)}
+                    aria-label="Close PDF viewer"
+                  >
+                    <X size={16} />
+                  </button>
                 </div>
-              )}
-            </section>
-            <form className="composer" onSubmit={sendQuestion}>
-              <textarea
-                value={question}
-                onChange={e => setQuestion(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendQuestion() } }}
-                placeholder={listening ? 'Listening… speak your question' : activeDocs.length > 1 ? `Ask anything across all ${activeDocs.length} PDFs…` : 'Ask anything about this PDF…'}
-                rows={1}
-                disabled={sending}
-              />
-              <button
-                type="button"
-                className={`mic-button ${listening ? 'recording' : ''}`}
-                onClick={toggleVoiceInput}
-                disabled={sending}
-                title={listening ? 'Stop listening' : 'Ask with voice'}
-                aria-label="Voice input"
-              >
-                {listening ? <MicOff size={17} /> : <Mic size={17} />}
-              </button>
-              <button className="send-button" disabled={!question.trim() || sending} aria-label="Send question">
-                {sending ? <LoaderCircle className="spin" size={18} /> : <Send size={18} />}
-              </button>
-              <div className="composer-hint">AI can make mistakes. Verify important details against the cited pages.</div>
-            </form>
-          </>
+
+                {viewerLoading ? (
+                  <div className="pdf-viewer-loading">
+                    <LoaderCircle className="spin" size={26} />
+                    <span>Loading PDF…</span>
+                  </div>
+                ) : viewerBlobUrl ? (
+                  <iframe
+                    key={`${viewerDocId}-${viewerPage}`}
+                    src={`${viewerBlobUrl}#page=${viewerPage}&view=FitH`}
+                    title="PDF Viewer"
+                    className="pdf-iframe"
+                  />
+                ) : null}
+              </aside>
+            )}
+          </div>
         )}
         <footer className="footer-note">Powered by Gemini · Qdrant retrieval · Your documents stay scoped to your account</footer>
       </main>

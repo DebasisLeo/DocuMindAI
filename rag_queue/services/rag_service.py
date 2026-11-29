@@ -1,3 +1,4 @@
+import base64
 import json
 import uuid
 import time
@@ -6,6 +7,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from langchain_community.document_loaders import PyPDFLoader
+from langchain_core.documents import Document as LCDocument
+from langchain_core.messages import HumanMessage
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
 from qdrant_client import QdrantClient, models
@@ -54,6 +57,47 @@ def _ensure_collection(client: QdrantClient, vector_size: int) -> None:
             pass
 
 
+def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
+    """Use Gemini Multimodal Vision to extract page-by-page text from scanned/image PDFs."""
+    pdf_bytes = Path(pdf_path).read_bytes()
+    if len(pdf_bytes) > 20 * 1024 * 1024:
+        raise ValueError("Scanned PDF exceeds 20 MB limit for Vision OCR.")
+
+    b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
+    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.0)
+    prompt = (
+        "Perform accurate OCR on every page of this scanned PDF document (preserve Bangla, English, or any language text). "
+        "Return ONLY a valid JSON array of objects, with no markdown fences or extra commentary. "
+        "Each object must have two keys: \"page\" (1-indexed integer page number) and \"text\" (all extracted text on that page)."
+    )
+    msg = HumanMessage(
+        content=[
+            {"type": "text", "text": prompt},
+            {"type": "media", "data": b64_pdf, "mime_type": "application/pdf"},
+        ]
+    )
+    response = _with_retries(lambda: llm.invoke([msg]))
+    raw = response.content if isinstance(response.content, str) else str(response.content)
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+
+    pages_data = json.loads(cleaned)
+    ocr_docs: list[LCDocument] = []
+    for item in pages_data:
+        if isinstance(item, dict) and str(item.get("text", "")).strip():
+            page_num = max(1, int(item.get("page", 1)))
+            ocr_docs.append(
+                LCDocument(
+                    page_content=str(item["text"]).strip(),
+                    metadata={"page": page_num - 1, "ocr": True},
+                )
+            )
+    return ocr_docs
+
+
 def index_pdf(
     pdf_path: str,
     document_id: str,
@@ -64,8 +108,16 @@ def index_pdf(
     docs = PyPDFLoader(pdf_path).load()
     splitter = RecursiveCharacterTextSplitter(chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap)
     chunks = splitter.split_documents(docs)
+
+    # Automatic Vision OCR fallback when standard text extraction finds no readable text
     if not chunks:
-        raise ValueError("No readable text was found in this PDF. Scanned PDFs need OCR before indexing.")
+        if progress:
+            progress(1, 10)
+        ocr_docs = _ocr_scanned_pdf_with_gemini(pdf_path)
+        chunks = splitter.split_documents(ocr_docs)
+
+    if not chunks:
+        raise ValueError("No readable text could be extracted even after OCR.")
 
     embeddings = get_embeddings()
     client = get_qdrant_client()
@@ -149,6 +201,7 @@ def retrieve_context(
         text = payload.get("text", "")
         context.append(f"[Document: {fname} | Page {page}]\n{text}")
         sources.append({
+            "document_id": payload.get("document_id"),
             "page": page,
             "filename": fname,
             "snippet": text[:180],

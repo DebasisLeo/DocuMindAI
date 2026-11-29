@@ -1,4 +1,4 @@
-@import url('[https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap](https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap)');
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
 
 :root {
   font-family: 'DM Sans', sans-serif;
@@ -360,7 +360,7 @@ button {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   flex-shrink: 0;
 }
 
@@ -397,12 +397,18 @@ button {
   color: #d7c7ff;
   font-size: 12px;
   font-weight: 600;
-  transition: border-color 0.15s ease, transform 0.15s ease;
+  transition: border-color 0.15s ease, transform 0.15s ease, background 0.15s ease;
 }
 
 .podcast-trigger-btn:hover:not(:disabled) {
   border-color: #9778eb;
   transform: translateY(-1px);
+}
+
+.podcast-trigger-btn.active {
+  border-color: #9778eb;
+  background: #2e2554;
+  color: #ffffff;
 }
 
 .podcast-trigger-btn:disabled {
@@ -510,6 +516,85 @@ button {
 
 .secure-text {
   font-weight: 400;
+}
+
+/* Split-Screen Workspace & PDF Viewer */
+.workspace-split {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.chat-column {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pdf-viewer-pane {
+  width: 46%;
+  min-width: 360px;
+  border-left: 1px solid #263247;
+  background: #0b101a;
+  display: flex;
+  flex-direction: column;
+}
+
+.pdf-viewer-header {
+  height: 46px;
+  padding: 0 14px;
+  border-bottom: 1px solid #263247;
+  background: #121a29;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pdf-viewer-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #dbe3f3;
+  min-width: 0;
+  flex: 1;
+}
+
+.pdf-viewer-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdf-switcher {
+  background: #1b2538;
+  color: #e2e8f5;
+  border: 1px solid #32415c;
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11px;
+  max-width: 140px;
+}
+
+.pdf-iframe {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  background: #1a202c;
+}
+
+.pdf-viewer-loading {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: #9aa8bd;
+  font-size: 13px;
 }
 
 /* Welcome & Dropzone */
@@ -726,6 +811,16 @@ button {
   font-size: 12px;
   background: #211e38;
   max-width: 100%;
+}
+
+.doc-badge.clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.doc-badge.clickable:hover {
+  border-color: #9376e8;
+  background: #2c2650;
 }
 
 .doc-badge span {
@@ -981,6 +1076,18 @@ button {
   background: #211e38;
   color: #c7b7ff;
   font-size: 11px;
+}
+
+.source-chip.clickable {
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.source-chip.clickable:hover {
+  background: #2f2952;
+  border-color: #9376e8;
+  color: #ffffff;
+  transform: translateY(-1px);
 }
 
 .dots {
@@ -1359,6 +1466,16 @@ button {
 }
 
 /* Tablet & Mobile Responsive */
+@media (max-width: 960px) {
+  .pdf-viewer-pane {
+    position: fixed;
+    inset: 66px 0 0 0;
+    width: 100%;
+    min-width: 0;
+    z-index: 35;
+  }
+}
+
 @media (max-width: 860px) {
   .sidebar {
     position: fixed;

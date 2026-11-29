@@ -1,3 +1,4 @@
+import base64
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -6,7 +7,8 @@ from typing import Iterator
 
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
 from rq import Retry
@@ -14,6 +16,8 @@ from rq.job import Job
 from rq.exceptions import NoSuchJobError
 from pypdf import PdfReader
 from io import BytesIO
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.messages import HumanMessage
 
 from app.config import settings
 from app.database import Base, engine, get_db, SessionLocal
@@ -23,7 +27,7 @@ from app.dependencies import get_current_user
 from client.rq_client import queue, redis_conn
 from queues.tasks import index_document_task, process_query_task
 from services.rag_service import delete_document_vectors, stream_answer_question, generate_podcast_script
-from services.storage_service import store_pdf, delete_stored_pdf
+from services.storage_service import store_pdf, delete_stored_pdf, download_to_temp
 from services.email_service import generate_otp, send_otp_email
 
 Base.metadata.create_all(bind=engine)
@@ -32,7 +36,7 @@ Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
 app = FastAPI(
     title="PDF RAG API",
     description="Multi-user asynchronous PDF RAG application",
-    version="3.2.0",
+    version="3.3.0",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -335,6 +339,28 @@ def get_document(document_id: str, current_user: User = Depends(get_current_user
     return {"document_id": doc.id, "filename": doc.filename, "status": doc.status, "chunk_count": doc.chunk_count, "error": doc.error}
 
 
+@app.get("/documents/{document_id}/file")
+def get_document_file(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    doc = _owned_document(db, document_id, current_user.id)
+    try:
+        local_path = download_to_temp(doc.stored_path)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Stored PDF file is no longer available on disk. Please re-upload.")
+
+    is_temp = local_path != doc.stored_path
+    cleanup = BackgroundTask(lambda: Path(local_path).unlink(missing_ok=True)) if is_temp else None
+    return FileResponse(
+        path=local_path,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{doc.filename}"'},
+        background=cleanup,
+    )
+
+
 @app.post("/documents/{document_id}/chat", status_code=202)
 def chat(document_id: str, payload: ChatPayload, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     doc = _owned_document(db, document_id, current_user.id)
@@ -507,6 +533,38 @@ def create_podcast_overview(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Could not generate audio overview: {str(exc)[:300]}")
     return {"dialogue": dialogue}
+
+
+@app.post("/audio/transcribe")
+async def transcribe_audio(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+):
+    audio_bytes = await file.read(10 * 1024 * 1024)
+    await file.close()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio recording")
+
+    mime_type = file.content_type or "audio/webm"
+    b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
+
+    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.0)
+    message = HumanMessage(
+        content=[
+            {
+                "type": "text",
+                "text": "Transcribe the spoken question in this audio accurately into plain text (Bangla or English). Return ONLY the transcribed text without quotes or commentary.",
+            },
+            {
+                "type": "media",
+                "data": b64_audio,
+                "mime_type": mime_type,
+            },
+        ]
+    )
+    response = llm.invoke([message])
+    text = response.content if isinstance(response.content, str) else str(response.content)
+    return {"text": text.strip()}
 
 
 @app.get("/jobs/{job_id}")
