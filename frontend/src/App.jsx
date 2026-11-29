@@ -311,7 +311,8 @@ function OtpBoxes({ value, onChange, disabled }) {
 }
 
 function AuthScreen({ onAuth }) {
-  const [mode, setMode] = useState('login')
+  // অ্যাপ ওপেন হলে প্রথমেই Register ইন্টারফেস দেখাবে
+  const [mode, setMode] = useState('register')
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -378,10 +379,18 @@ function AuthScreen({ onAuth }) {
         switchMode('login', false)
       }
     } catch (err) {
-      setError(err.message)
-      if (mode === 'login' && err.message.toLowerCase().includes('not verified')) {
-        setInfo('Please enter the verification code sent to your email, or request a new one.')
+      const msg = err.message || ''
+      if (mode === 'login' && msg.toLowerCase().includes('not verified')) {
+        setError('')
+        setInfo('Please verify your email first with the 6-digit code sent to your inbox.')
         switchMode('verify', false)
+      } else if (mode === 'login' && msg.toLowerCase().includes('incorrect email or password')) {
+        // লগইন ব্যর্থ হলে বা অ্যাকাউন্ট না থাকলে রেজিস্টার ইন্টারফেসে নিয়ে যাবে
+        setError('')
+        setInfo('No account found or invalid login. Please register an account first to continue.')
+        switchMode('register', false)
+      } else {
+        setError(msg)
       }
     } finally {
       setBusy(false)
@@ -419,8 +428,8 @@ function AuthScreen({ onAuth }) {
   }
 
   const subtitles = {
-    login: 'Upload PDFs, ask questions, and get answers grounded in your documents.',
-    register: 'Create an account to start chatting with multiple documents.',
+    login: 'Sign in if you already have a registered account.',
+    register: 'Please register an account first to upload PDFs and use DocuMind AI.',
     verify: `Enter the 6-digit code sent to ${email || 'your email'}.`,
     forgot: 'Enter your registered email to receive a 6-digit reset code.',
     reset: `Enter the 6-digit code sent to ${email} and choose a new password.`,
@@ -428,7 +437,7 @@ function AuthScreen({ onAuth }) {
 
   const buttonLabels = {
     login: 'Sign in',
-    register: 'Create account',
+    register: 'Register & Continue',
     verify: 'Verify & continue',
     forgot: 'Send reset code',
     reset: 'Update password',
@@ -530,16 +539,23 @@ function AuthScreen({ onAuth }) {
         <p className="switch-auth">
           {mode === 'login' ? (
             <>
-              New to DocuMind?{' '}
+              Don&apos;t have an account?{' '}
               <button type="button" onClick={() => switchMode('register')}>
-                Create an account
+                Register first
+              </button>
+            </>
+          ) : mode === 'register' ? (
+            <>
+              Already registered?{' '}
+              <button type="button" onClick={() => switchMode('login')}>
+                Sign in
               </button>
             </>
           ) : (
             <>
-              Remember your credentials?{' '}
-              <button type="button" onClick={() => switchMode('login')}>
-                Back to Sign in
+              Need a new account?{' '}
+              <button type="button" onClick={() => switchMode('register')}>
+                Go to Register
               </button>
             </>
           )}
