@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     chunk_size: int = 1200
     chunk_overlap: int = 180
     embedding_batch_size: int = 16
+    brevo_api_key: str | None = None
+    email_from: str = "joydebasis@gmail.com"
 
     @property
     def allowed_origins(self) -> list[str]:

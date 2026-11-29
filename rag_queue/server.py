@@ -1,5 +1,6 @@
 import json
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -8,7 +9,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
-from sqlalchemy.exc import IntegrityError
 from rq import Retry
 from rq.job import Job
 from rq.exceptions import NoSuchJobError
@@ -24,6 +24,7 @@ from client.rq_client import queue, redis_conn
 from queues.tasks import index_document_task, process_query_task
 from services.rag_service import delete_document_vectors, stream_answer_question
 from services.storage_service import store_pdf, delete_stored_pdf
+from services.email_service import generate_otp, send_otp_email
 
 Base.metadata.create_all(bind=engine)
 Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
@@ -37,7 +38,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -47,8 +48,42 @@ class AuthPayload(BaseModel):
     password: str = Field(min_length=8, max_length=128)
 
 
+class RegisterPayload(AuthPayload):
+    full_name: str | None = Field(default=None, max_length=120)
+
+
+class VerifyOtpPayload(BaseModel):
+    email: EmailStr
+    otp: str = Field(min_length=6, max_length=6)
+
+
+class EmailOnlyPayload(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordPayload(BaseModel):
+    email: EmailStr
+    otp: str = Field(min_length=6, max_length=6)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class ProfileUpdatePayload(BaseModel):
+    full_name: str | None = Field(default=None, max_length=120)
+    avatar_url: str | None = Field(default=None, max_length=1_500_000)
+
+
 class ChatPayload(BaseModel):
     query: str = Field(min_length=1, max_length=8000)
+
+
+def _user_summary(user: User) -> dict:
+    return {
+        "id": user.id,
+        "email": user.email,
+        "full_name": user.full_name or user.email.split("@")[0],
+        "avatar_url": user.avatar_url,
+        "is_verified": user.is_verified,
+    }
 
 
 def _enqueue_owned_job(func, args: tuple, document_id: str, owner_id: str, job_type: str, **options):
@@ -86,21 +121,80 @@ def health():
 
 
 @app.post("/auth/register")
-def register(payload: AuthPayload, db: Session = Depends(get_db)):
+def register(payload: RegisterPayload, db: Session = Depends(get_db)):
     email = payload.email.lower()
-    user = User(id=str(uuid.uuid4()), email=email, password_hash=hash_password(payload.password))
-    db.add(user)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
+    existing = db.query(User).filter(User.email == email).first()
+    if existing and existing.is_verified:
         raise HTTPException(status_code=409, detail="An account with this email already exists")
-    return {"access_token": create_access_token(user.id), "token_type": "bearer", "user": {"id": user.id, "email": user.email}}
+
+    otp = generate_otp()
+    expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+    clean_name = (payload.full_name or "").strip() or email.split("@")[0]
+
+    if existing and not existing.is_verified:
+        existing.password_hash = hash_password(payload.password)
+        existing.full_name = clean_name
+        existing.otp_code = otp
+        existing.otp_expires_at = expires
+        user = existing
+    else:
+        user = User(
+            id=str(uuid.uuid4()),
+            email=email,
+            password_hash=hash_password(payload.password),
+            full_name=clean_name,
+            is_verified=False,
+            otp_code=otp,
+            otp_expires_at=expires,
+        )
+        db.add(user)
+
+    send_otp_email(email, otp, purpose="Email Verification")
+    db.commit()
+    return {
+        "requires_verification": True,
+        "email": email,
+        "message": "Verification code sent to your email.",
+    }
 
 
-@app.get("/auth/me")
-def me(current_user: User = Depends(get_current_user)):
-    return {"id": current_user.id, "email": current_user.email}
+@app.post("/auth/verify-email")
+def verify_email(payload: VerifyOtpPayload, db: Session = Depends(get_db)):
+    email = payload.email.lower()
+    user = db.query(User).filter(User.email == email).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+    if user.is_verified:
+        return {"access_token": create_access_token(user.id), "token_type": "bearer", "user": _user_summary(user)}
+
+    now = datetime.now(timezone.utc)
+    if not user.otp_code or user.otp_code != payload.otp.strip():
+        raise HTTPException(status_code=400, detail="Invalid verification code")
+    if not user.otp_expires_at or user.otp_expires_at < now:
+        raise HTTPException(status_code=400, detail="Verification code has expired. Please request a new one.")
+
+    user.is_verified = True
+    user.otp_code = None
+    user.otp_expires_at = None
+    db.commit()
+    return {"access_token": create_access_token(user.id), "token_type": "bearer", "user": _user_summary(user)}
+
+
+@app.post("/auth/resend-otp")
+def resend_otp(payload: EmailOnlyPayload, db: Session = Depends(get_db)):
+    email = payload.email.lower()
+    user = db.query(User).filter(User.email == email).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+    if user.is_verified:
+        raise HTTPException(status_code=400, detail="Email is already verified")
+
+    otp = generate_otp()
+    user.otp_code = otp
+    user.otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+    send_otp_email(email, otp, purpose="Email Verification")
+    db.commit()
+    return {"message": "A new verification code has been sent to your email."}
 
 
 @app.post("/auth/login")
@@ -108,7 +202,65 @@ def login(payload: AuthPayload, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == payload.email.lower()).first()
     if user is None or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Incorrect email or password")
-    return {"access_token": create_access_token(user.id), "token_type": "bearer", "user": {"id": user.id, "email": user.email}}
+    if not user.is_verified:
+        raise HTTPException(status_code=403, detail="Email not verified. Please verify your email first.")
+    return {"access_token": create_access_token(user.id), "token_type": "bearer", "user": _user_summary(user)}
+
+
+@app.post("/auth/forgot-password")
+def forgot_password(payload: EmailOnlyPayload, db: Session = Depends(get_db)):
+    email = payload.email.lower()
+    user = db.query(User).filter(User.email == email).first()
+    if user is not None:
+        otp = generate_otp()
+        user.otp_code = otp
+        user.otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+        send_otp_email(email, otp, purpose="Password Reset")
+        db.commit()
+    return {"message": "If an account exists with this email, a password reset code has been sent."}
+
+
+@app.post("/auth/reset-password")
+def reset_password(payload: ResetPasswordPayload, db: Session = Depends(get_db)):
+    email = payload.email.lower()
+    user = db.query(User).filter(User.email == email).first()
+    now = datetime.now(timezone.utc)
+    if (
+        user is None
+        or not user.otp_code
+        or user.otp_code != payload.otp.strip()
+        or not user.otp_expires_at
+        or user.otp_expires_at < now
+    ):
+        raise HTTPException(status_code=400, detail="Invalid or expired reset code")
+
+    user.password_hash = hash_password(payload.new_password)
+    user.is_verified = True
+    user.otp_code = None
+    user.otp_expires_at = None
+    db.commit()
+    return {"message": "Password reset successful. You can now log in with your new password."}
+
+
+@app.get("/auth/me")
+def me(current_user: User = Depends(get_current_user)):
+    return _user_summary(current_user)
+
+
+@app.put("/auth/profile")
+def update_profile(
+    payload: ProfileUpdatePayload,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.full_name is not None:
+        cleaned = payload.full_name.strip()
+        current_user.full_name = cleaned if cleaned else current_user.email.split("@")[0]
+    if payload.avatar_url is not None:
+        current_user.avatar_url = payload.avatar_url.strip() or None
+    db.commit()
+    db.refresh(current_user)
+    return _user_summary(current_user)
 
 
 @app.post("/documents/upload", status_code=202)
