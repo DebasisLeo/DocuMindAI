@@ -2,7 +2,6 @@ import base64
 import json
 import uuid
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -24,15 +23,20 @@ def get_embeddings() -> GoogleGenerativeAIEmbeddings:
     return GoogleGenerativeAIEmbeddings(model=settings.gemini_embedding_model)
 
 
-def _with_retries(operation, attempts: int = 4):
-    """Retry transient embedding/API failures with bounded exponential backoff."""
+def _with_retries(operation, attempts: int = 6):
+    """Retry transient and 429 rate-limit failures with quota-aware backoff."""
     for attempt in range(attempts):
         try:
             return operation()
-        except Exception:
+        except Exception as exc:
             if attempt == attempts - 1:
                 raise
-            time.sleep(min(2 ** (attempt + 1), 12))
+            err_text = str(exc)
+            if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text or "quota" in err_text.lower():
+                # Free tier embedding quota is 30,000 tokens/min; wait ~62s for the minute window to reset
+                time.sleep(62)
+            else:
+                time.sleep(min(2 ** (attempt + 1), 15))
 
 
 def _ensure_collection(client: QdrantClient, vector_size: int) -> None:
@@ -106,7 +110,8 @@ def index_pdf(
     source_filename: str | None = None,
 ) -> int:
     docs = PyPDFLoader(pdf_path).load()
-    splitter = RecursiveCharacterTextSplitter(chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap)
+    effective_chunk_size = max(settings.chunk_size, 2000)
+    splitter = RecursiveCharacterTextSplitter(chunk_size=effective_chunk_size, chunk_overlap=settings.chunk_overlap)
     chunks = splitter.split_documents(docs)
 
     # Automatic Vision OCR fallback when standard text extraction finds no readable text
@@ -123,35 +128,38 @@ def index_pdf(
     client = get_qdrant_client()
     delete_document_vectors(document_id, owner_id)
 
-    batch_size = max(1, settings.embedding_batch_size)
+    # Keep each batch small (~10 chunks ≈ 4,000–5,000 tokens) to stay within the 30k TPM Free Tier limit
+    batch_size = min(max(1, settings.embedding_batch_size), 10)
     batches = [chunks[i:i + batch_size] for i in range(0, len(chunks), batch_size)]
     total = len(chunks)
     indexed = 0
     collection_ready = False
 
-    def embed_batch(batch):
-        return _with_retries(lambda: embeddings.embed_documents([c.page_content for c in batch]))
+    for idx, batch in enumerate(batches):
+        vectors = _with_retries(lambda b=batch: embeddings.embed_documents([c.page_content for c in b]))
+        if not collection_ready:
+            _ensure_collection(client, len(vectors[0]))
+            collection_ready = True
+        points = []
+        for chunk, vector in zip(batch, vectors):
+            page = chunk.metadata.get("page", 0)
+            payload = {
+                "document_id": document_id,
+                "owner_id": owner_id,
+                "text": chunk.page_content,
+                "page": int(page) + 1 if isinstance(page, int) else page,
+                "source": source_filename or Path(pdf_path).name,
+            }
+            points.append(models.PointStruct(id=str(uuid.uuid4()), vector=vector, payload=payload))
+        client.upsert(collection_name=settings.qdrant_collection, points=points, wait=True)
+        indexed += len(points)
+        if progress:
+            progress(indexed, total)
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for batch, vectors in zip(batches, pool.map(embed_batch, batches)):
-            if not collection_ready:
-                _ensure_collection(client, len(vectors[0]))
-                collection_ready = True
-            points = []
-            for chunk, vector in zip(batch, vectors):
-                page = chunk.metadata.get("page", 0)
-                payload = {
-                    "document_id": document_id,
-                    "owner_id": owner_id,
-                    "text": chunk.page_content,
-                    "page": int(page) + 1 if isinstance(page, int) else page,
-                    "source": source_filename or Path(pdf_path).name,
-                }
-                points.append(models.PointStruct(id=str(uuid.uuid4()), vector=vector, payload=payload))
-            client.upsert(collection_name=settings.qdrant_collection, points=points, wait=True)
-            indexed += len(points)
-            if progress:
-                progress(indexed, total)
+        # Pace requests on larger documents so we stay safely within 30k tokens/minute
+        if idx < len(batches) - 1 and total > 25:
+            time.sleep(8)
+
     return indexed
 
 
