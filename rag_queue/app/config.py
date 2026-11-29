@@ -30,9 +30,9 @@ class Settings(BaseSettings):
 
     max_history_page_size: int = 100
     retrieval_k: int = 5
-    chunk_size: int = 1200
-    chunk_overlap: int = 180
-    embedding_batch_size: int = 16
+    chunk_size: int = 1800
+    chunk_overlap: int = 200
+    embedding_batch_size: int = 64
     brevo_api_key: str | None = None
     email_from: str = "joydebasis@gmail.com"
 

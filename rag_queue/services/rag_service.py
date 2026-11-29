@@ -2,7 +2,7 @@ import uuid
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
-
+from concurrent.futures import ThreadPoolExecutor
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
@@ -68,29 +68,37 @@ def index_pdf(
     embeddings = get_embeddings()
     client = get_qdrant_client()
     delete_document_vectors(document_id, owner_id)
-    batch_size = max(1, settings.embedding_batch_size)
-    indexed = 0
-    total = len(chunks)
 
-    for start in range(0, total, batch_size):
-        batch = chunks[start:start + batch_size]
-        vectors = _with_retries(lambda: embeddings.embed_documents([chunk.page_content for chunk in batch]))
-        _ensure_collection(client, len(vectors[0]))
-        points = []
-        for chunk, vector in zip(batch, vectors):
-            page = chunk.metadata.get("page", 0)
-            payload = {
-                "document_id": document_id,
-                "owner_id": owner_id,
-                "text": chunk.page_content,
-                "page": int(page) + 1 if isinstance(page, int) else page,
-                "source": source_filename or Path(pdf_path).name,
-            }
-            points.append(models.PointStruct(id=str(uuid.uuid4()), vector=vector, payload=payload))
-        client.upsert(collection_name=settings.qdrant_collection, points=points, wait=True)
-        indexed += len(points)
-        if progress:
-            progress(indexed, total)
+    batch_size = max(1, settings.embedding_batch_size)
+    batches = [chunks[i:i + batch_size] for i in range(0, len(chunks), batch_size)]
+    total = len(chunks)
+    indexed = 0
+    collection_ready = False
+
+    def embed_batch(batch):
+        return _with_retries(lambda: embeddings.embed_documents([c.page_content for c in batch]))
+
+    # Embed up to 3 batches concurrently to cut network wait time
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for batch, vectors in zip(batches, pool.map(embed_batch, batches)):
+            if not collection_ready:
+                _ensure_collection(client, len(vectors[0]))
+                collection_ready = True
+            points = []
+            for chunk, vector in zip(batch, vectors):
+                page = chunk.metadata.get("page", 0)
+                payload = {
+                    "document_id": document_id,
+                    "owner_id": owner_id,
+                    "text": chunk.page_content,
+                    "page": int(page) + 1 if isinstance(page, int) else page,
+                    "source": source_filename or Path(pdf_path).name,
+                }
+                points.append(models.PointStruct(id=str(uuid.uuid4()), vector=vector, payload=payload))
+            client.upsert(collection_name=settings.qdrant_collection, points=points, wait=True)
+            indexed += len(points)
+            if progress:
+                progress(indexed, total)
     return indexed
 
 
