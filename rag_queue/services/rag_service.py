@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 import uuid
 import time
 from pathlib import Path
@@ -33,7 +34,6 @@ def _with_retries(operation, attempts: int = 6):
                 raise
             err_text = str(exc)
             if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text or "quota" in err_text.lower():
-                # Free tier embedding quota is 30,000 tokens/min; wait ~62s for the minute window to reset
                 time.sleep(62)
             else:
                 time.sleep(min(2 ** (attempt + 1), 15))
@@ -82,11 +82,7 @@ def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
     )
     response = _with_retries(lambda: llm.invoke([msg]))
     raw = response.content if isinstance(response.content, str) else str(response.content)
-    cleaned = raw.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.strip("`")
-        if cleaned.lower().startswith("json"):
-            cleaned = cleaned[4:].strip()
+    cleaned = _strip_json_fences(raw)
 
     pages_data = json.loads(cleaned)
     ocr_docs: list[LCDocument] = []
@@ -102,6 +98,15 @@ def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
     return ocr_docs
 
 
+def _strip_json_fences(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+    return cleaned
+
+
 def index_pdf(
     pdf_path: str,
     document_id: str,
@@ -114,7 +119,6 @@ def index_pdf(
     splitter = RecursiveCharacterTextSplitter(chunk_size=effective_chunk_size, chunk_overlap=settings.chunk_overlap)
     chunks = splitter.split_documents(docs)
 
-    # Automatic Vision OCR fallback when standard text extraction finds no readable text
     if not chunks:
         if progress:
             progress(1, 10)
@@ -128,7 +132,6 @@ def index_pdf(
     client = get_qdrant_client()
     delete_document_vectors(document_id, owner_id)
 
-    # Keep each batch small (~10 chunks ≈ 4,000–5,000 tokens) to stay within the 30k TPM Free Tier limit
     batch_size = min(max(1, settings.embedding_batch_size), 10)
     batches = [chunks[i:i + batch_size] for i in range(0, len(chunks), batch_size)]
     total = len(chunks)
@@ -156,11 +159,25 @@ def index_pdf(
         if progress:
             progress(indexed, total)
 
-        # Pace requests on larger documents so we stay safely within 30k tokens/minute
         if idx < len(batches) - 1 and total > 25:
             time.sleep(8)
 
     return indexed
+
+
+def _keyword_overlap_score(query: str, text: str) -> float:
+    """Compute lexical keyword overlap boost for Hybrid Search reranking."""
+    stop_words = {
+        "the", "and", "for", "that", "this", "with", "from", "what", "when", "where",
+        "which", "who", "how", "why", "are", "was", "were", "have", "has", "had", "into",
+        "about", "can", "will", "would", "should", "could", "all", "any", "pdf", "document",
+    }
+    q_tokens = {w for w in re.findall(r"\w{3,}", query.lower()) if w not in stop_words}
+    if not q_tokens:
+        return 0.0
+    t_lower = text.lower()
+    matches = sum(1 for tok in q_tokens if tok in t_lower)
+    return matches / len(q_tokens)
 
 
 def retrieve_context(
@@ -170,6 +187,7 @@ def retrieve_context(
     history: list[dict[str, str]] | None = None,
     custom_limit: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    """Hybrid Search: fetch wider semantic candidates from Qdrant, then rerank with lexical keyword boost."""
     client = get_qdrant_client()
     if not client.collection_exists(settings.qdrant_collection):
         return [], []
@@ -189,7 +207,8 @@ def retrieve_context(
         else models.FieldCondition(key="document_id", match=models.MatchAny(any=doc_id_list))
     )
 
-    search_limit = custom_limit or (settings.retrieval_k if len(doc_id_list) == 1 else max(settings.retrieval_k * 2, 10))
+    final_limit = custom_limit or (settings.retrieval_k if len(doc_id_list) == 1 else max(settings.retrieval_k * 2, 10))
+    candidate_limit = min(final_limit * 3, 36)
 
     result = client.query_points(
         collection_name=settings.qdrant_collection,
@@ -198,11 +217,25 @@ def retrieve_context(
             doc_condition,
             models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)),
         ]),
-        limit=search_limit,
+        limit=candidate_limit,
         with_payload=True,
     )
-    sources, context = [], []
+
+    # Hybrid Reranking: combine cosine similarity (78%) + exact keyword overlap (22%)
+    scored_points = []
     for point in result.points:
+        payload = point.payload or {}
+        text = payload.get("text", "")
+        sem_score = float(point.score) if point.score is not None else 0.0
+        lex_score = _keyword_overlap_score(query, text)
+        hybrid_score = (0.78 * sem_score) + (0.22 * lex_score)
+        scored_points.append((hybrid_score, point))
+
+    scored_points.sort(key=lambda item: item[0], reverse=True)
+    top_points = [pt for _, pt in scored_points[:final_limit]]
+
+    sources, context = [], []
+    for point in top_points:
         payload = point.payload or {}
         page = payload.get("page", "Unknown")
         fname = payload.get("source", "PDF")
@@ -276,6 +309,116 @@ def stream_answer_question(
     yield {"type": "done"}
 
 
+def detect_smart_tools(document_ids: list[str], owner_id: str) -> dict[str, Any]:
+    """Classify the uploaded PDF(s) and return only the context-appropriate Smart Tools."""
+    _, context = retrieve_context(
+        query="Document title, purpose, table of contents, dates, deadlines, tasks, arguments, methodology, concepts",
+        document_ids=document_ids,
+        owner_id=owner_id,
+        custom_limit=8,
+    )
+    if not context:
+        return {"doc_type": "General Document", "recommended_tools": ["blind_spot"]}
+
+    prompt = (
+        "Analyze these PDF excerpts and classify what kind of document(s) they are, then select ONLY the tools that truly make sense for this content.\n"
+        "Available tool IDs:\n"
+        "- \"mind_map\": Best for textbooks, research papers, technical guides, history, or multi-concept study material.\n"
+        "- \"action_items\": Best for syllabi, meeting notes, project proposals, schedules, assignments, or manuals with tasks/dates.\n"
+        "- \"devils_advocate\": Best for research papers, business plans, legal contracts, essays, or persuasive proposals with arguments/claims.\n"
+        "- \"blind_spot\": Best for reports, proposals, CVs, study notes, or analyses where missing information or gaps matter.\n\n"
+        "Return ONLY valid JSON with keys:\n"
+        "\"doc_type\" (short 2-4 word category like \"Academic Research Paper\" or \"Course Syllabus\") and "
+        "\"recommended_tools\" (array of 2 to 4 relevant tool IDs from the list above).\n\n"
+        "PDF EXCERPTS:\n" + "\n\n".join(context[:6])
+    )
+    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.1)
+    response = llm.invoke([("human", prompt)])
+    raw = response.content if isinstance(response.content, str) else str(response.content)
+    try:
+        parsed = json.loads(_strip_json_fences(raw))
+        allowed = {"mind_map", "action_items", "devils_advocate", "blind_spot"}
+        tools = [t for t in parsed.get("recommended_tools", []) if t in allowed]
+        if not tools:
+            tools = ["mind_map", "blind_spot"]
+        return {
+            "doc_type": str(parsed.get("doc_type", "Document"))[:60],
+            "recommended_tools": tools,
+        }
+    except Exception:
+        return {"doc_type": "Document Workspace", "recommended_tools": ["mind_map", "blind_spot"]}
+
+
+def run_smart_tool(tool_id: str, document_ids: list[str], owner_id: str) -> dict[str, Any]:
+    """Execute a context-aware smart tool and return structured JSON for interactive UI rendering."""
+    sources, context = retrieve_context(
+        query="Core concepts, relationships, deadlines, tasks, claims, methodology, limitations, and missing details",
+        document_ids=document_ids,
+        owner_id=owner_id,
+        custom_limit=14,
+    )
+    if not context:
+        raise ValueError("No readable context found in the selected PDFs.")
+
+    context_blob = "\n\n".join(context)
+    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.25)
+
+    if tool_id == "mind_map":
+        prompt = (
+            "Extract a structured Knowledge Graph / Mind Map from the PDF context.\n"
+            "Return ONLY valid JSON with:\n"
+            "- \"central_topic\": string (main subject)\n"
+            "- \"branches\": array of 4 to 7 objects, each with:\n"
+            "  - \"title\": string (concept/theme)\n"
+            "  - \"summary\": string (1-2 sentence explanation)\n"
+            "  - \"page\": integer or string (source page)\n"
+            "  - \"subtopics\": array of 2 to 4 short strings\n\n"
+            "PDF CONTEXT:\n" + context_blob
+        )
+    elif tool_id == "action_items":
+        prompt = (
+            "Extract all actionable tasks, deliverables, rules, and deadlines from the PDF context.\n"
+            "Return ONLY valid JSON with:\n"
+            "- \"items\": array of objects, each with:\n"
+            "  - \"task\": string (clear action item)\n"
+            "  - \"deadline\": string (date/time if mentioned, else \"No fixed date\")\n"
+            "  - \"owner\": string (person/role responsible if mentioned, else \"General\")\n"
+            "  - \"priority\": \"High\" | \"Medium\" | \"Low\"\n"
+            "  - \"page\": integer or string\n\n"
+            "PDF CONTEXT:\n" + context_blob
+        )
+    elif tool_id == "devils_advocate":
+        prompt = (
+            "Act as a rigorous critical reviewer (Devil's Advocate). Challenge the claims, assumptions, methodology, or terms in the PDF context.\n"
+            "Return ONLY valid JSON with:\n"
+            "- \"overall_verdict\": string (2 sentence critical assessment)\n"
+            "- \"challenges\": array of 4 to 6 objects, each with:\n"
+            "  - \"claim\": string (what the document states or assumes)\n"
+            "  - \"critique\": string (why this could be flawed, risky, or unsubstantiated)\n"
+            "  - \"question_to_ask\": string (sharp follow-up question to test this claim)\n"
+            "  - \"page\": integer or string\n\n"
+            "PDF CONTEXT:\n" + context_blob
+        )
+    elif tool_id == "blind_spot":
+        prompt = (
+            "Identify what is MISSING, unaddressed, or incomplete (Blind Spots & Knowledge Gaps) in the PDF context relative to its topic.\n"
+            "Return ONLY valid JSON with:\n"
+            "- \"coverage_summary\": string (what the PDF covers well)\n"
+            "- \"gaps\": array of 4 to 6 objects, each with:\n"
+            "  - \"missing_topic\": string (what is absent or under-explained)\n"
+            "  - \"why_it_matters\": string (impact of this missing information)\n"
+            "  - \"suggested_question\": string (question to investigate further)\n\n"
+            "PDF CONTEXT:\n" + context_blob
+        )
+    else:
+        raise ValueError(f"Unknown smart tool: {tool_id}")
+
+    response = llm.invoke([("human", prompt)])
+    raw = response.content if isinstance(response.content, str) else str(response.content)
+    data = json.loads(_strip_json_fences(raw))
+    return {"tool_id": tool_id, "data": data, "sources": sources[:6]}
+
+
 def generate_podcast_script(document_ids: list[str], owner_id: str) -> list[dict[str, str]]:
     """Generate a natural two-host conversational audio summary script from selected PDFs."""
     _, context = retrieve_context(
@@ -302,13 +445,7 @@ def generate_podcast_script(document_ids: list[str], owner_id: str) -> list[dict
     raw = response.content
     if isinstance(raw, list):
         raw = "".join(str(item.get("text", item)) if isinstance(item, dict) else str(item) for item in raw)
-    cleaned = str(raw).strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.strip("`")
-        if cleaned.lower().startswith("json"):
-            cleaned = cleaned[4:].strip()
-
-    turns = json.loads(cleaned)
+    turns = json.loads(_strip_json_fences(str(raw)))
     dialogue = []
     for item in turns:
         if isinstance(item, dict) and item.get("text"):

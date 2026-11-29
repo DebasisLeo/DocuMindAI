@@ -6,10 +6,33 @@ import {
   BrainCircuit, FileText, FileUp, Send, LogOut, Trash2,
   LoaderCircle, CheckCircle2, AlertCircle, Plus, Sparkles, Camera, X, Pencil, Menu,
   Copy, Check, UploadCloud, ShieldCheck, Mic, MicOff, Volume2, Square, Headphones, Play, Pause,
-  PanelRight,
+  PanelRight, Network, CalendarCheck, Scale, EyeOff, Download,
 } from 'lucide-react'
 
 const TOKEN_KEY = 'documind_access_token'
+
+const SMART_TOOL_META = {
+  mind_map: {
+    label: 'Knowledge Mind Map',
+    desc: 'Visual concept graph & subtopics',
+    icon: Network,
+  },
+  action_items: {
+    label: 'Tasks & Deadlines',
+    desc: 'Extract deliverables & calendar (.ics)',
+    icon: CalendarCheck,
+  },
+  devils_advocate: {
+    label: "Devil's Advocate",
+    desc: 'Challenge claims & weak assumptions',
+    icon: Scale,
+  },
+  blind_spot: {
+    label: 'Blind-Spot Detector',
+    desc: 'Find missing topics & knowledge gaps',
+    icon: EyeOff,
+  },
+}
 
 function stripMarkdownForSpeech(md) {
   return (md || '')
@@ -20,6 +43,176 @@ function stripMarkdownForSpeech(md) {
     .replace(/[#>*_~|-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+function downloadIcsCalendar(items) {
+  const nowStamp = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
+  const tomorrow = new Date(Date.now() + 86400000)
+  const defaultDate = tomorrow.toISOString().slice(0, 10).replace(/-/g, '')
+
+  const events = (items || []).map((item, idx) => {
+    const summary = (item.task || 'Document Action Item').replace(/[\r\n]+/g, ' ')
+    const desc = `Owner: ${item.owner || 'General'} | Priority: ${item.priority || 'Medium'} | Deadline note: ${item.deadline || 'N/A'} | Page ${item.page || '?'}`
+    return [
+      'BEGIN:VEVENT',
+      `UID:documind-${Date.now()}-${idx}@documind.ai`,
+      `DTSTAMP:${nowStamp}`,
+      `DTSTART;VALUE=DATE:${defaultDate}`,
+      `SUMMARY:${summary}`,
+      `DESCRIPTION:${desc}`,
+      'END:VEVENT',
+    ].join('\r\n')
+  })
+
+  const icsContent = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//DocuMind AI//Action Items//EN',
+    ...events,
+    'END:VCALENDAR',
+  ].join('\r\n')
+
+  const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'documind-action-items.ics'
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function SmartToolModal({ result, onClose, onAskFollowUp, onJumpToPage }) {
+  if (!result) return null
+  const { tool_id, data } = result
+  const meta = SMART_TOOL_META[tool_id] || { label: 'Smart Insight' }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="auth-card smart-modal-card" onClick={e => e.stopPropagation()}>
+        <button type="button" className="modal-close" onClick={onClose} aria-label="Close modal">
+          <X size={18} />
+        </button>
+        <p className="eyebrow">CONTEXT-AWARE AI WORKSPACE</p>
+        <h2 className="modal-title">{meta.label}</h2>
+
+        {tool_id === 'mind_map' && (
+          <div className="smart-body">
+            <div className="mindmap-center">{data.central_topic}</div>
+            <div className="mindmap-grid">
+              {(data.branches || []).map((b, idx) => (
+                <div className="smart-card-item" key={idx}>
+                  <div className="smart-card-top">
+                    <strong>{b.title}</strong>
+                    {b.page && (
+                      <button type="button" className="mini-page-btn" onClick={() => { onClose(); onJumpToPage(b.page) }}>
+                        Page {b.page}
+                      </button>
+                    )}
+                  </div>
+                  <p className="smart-card-desc">{b.summary}</p>
+                  <div className="subtopic-pills">
+                    {(b.subtopics || []).map((st, sIdx) => (
+                      <button
+                        type="button"
+                        key={sIdx}
+                        className="subtopic-pill"
+                        onClick={() => { onClose(); onAskFollowUp(`Explain "${st}" under ${b.title} in detail.`) }}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {tool_id === 'action_items' && (
+          <div className="smart-body">
+            <div className="smart-toolbar">
+              <span className="muted-small">{(data.items || []).length} actionable items extracted</span>
+              {(data.items || []).length > 0 && (
+                <button type="button" className="ghost-btn" onClick={() => downloadIcsCalendar(data.items)}>
+                  <Download size={13} /> Export Calendar (.ics)
+                </button>
+              )}
+            </div>
+            <div className="smart-list">
+              {(data.items || []).map((item, idx) => (
+                <div className="smart-card-item" key={idx}>
+                  <div className="smart-card-top">
+                    <span className={`priority-tag ${(item.priority || 'medium').toLowerCase()}`}>{item.priority || 'Medium'}</span>
+                    <span className="deadline-tag">{item.deadline || 'No fixed date'}</span>
+                    {item.page && (
+                      <button type="button" className="mini-page-btn" onClick={() => { onClose(); onJumpToPage(item.page) }}>
+                        Page {item.page}
+                      </button>
+                    )}
+                  </div>
+                  <div className="smart-task-title">{item.task}</div>
+                  <div className="muted-small">Owner: {item.owner || 'General'}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {tool_id === 'devils_advocate' && (
+          <div className="smart-body">
+            {data.overall_verdict && <div className="verdict-box">{data.overall_verdict}</div>}
+            <div className="smart-list">
+              {(data.challenges || []).map((c, idx) => (
+                <div className="smart-card-item" key={idx}>
+                  <div className="smart-card-top">
+                    <strong>Claim: {c.claim}</strong>
+                    {c.page && (
+                      <button type="button" className="mini-page-btn" onClick={() => { onClose(); onJumpToPage(c.page) }}>
+                        Page {c.page}
+                      </button>
+                    )}
+                  </div>
+                  <p className="smart-card-desc">{c.critique}</p>
+                  {c.question_to_ask && (
+                    <button
+                      type="button"
+                      className="subtopic-pill"
+                      onClick={() => { onClose(); onAskFollowUp(c.question_to_ask) }}
+                    >
+                      Ask AI: {c.question_to_ask}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {tool_id === 'blind_spot' && (
+          <div className="smart-body">
+            {data.coverage_summary && <div className="verdict-box">{data.coverage_summary}</div>}
+            <div className="smart-list">
+              {(data.gaps || []).map((g, idx) => (
+                <div className="smart-card-item" key={idx}>
+                  <strong>Missing: {g.missing_topic}</strong>
+                  <p className="smart-card-desc">{g.why_it_matters}</p>
+                  {g.suggested_question && (
+                    <button
+                      type="button"
+                      className="subtopic-pill"
+                      onClick={() => { onClose(); onAskFollowUp(g.suggested_question) }}
+                    >
+                      Investigate: {g.suggested_question}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
 }
 
 function UserAvatar({ user, size = 32 }) {
@@ -496,13 +689,13 @@ function App() {
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
 
-  // Voice Input (MediaRecorder + Gemini Transcribe) & Single-Message TTS states
+  // Voice Input & TTS
   const [listening, setListening] = useState(false)
   const [speakingMsgId, setSpeakingMsgId] = useState(null)
   const mediaRecorderRef = useRef(null)
   const audioChunksRef = useRef([])
 
-  // Podcast Audio Overview states
+  // Podcast Audio Overview
   const [podcastLoading, setPodcastLoading] = useState(false)
   const [podcastDialogue, setPodcastDialogue] = useState([])
   const [podcastOpen, setPodcastOpen] = useState(false)
@@ -510,12 +703,18 @@ function App() {
   const [podcastTurnIndex, setPodcastTurnIndex] = useState(0)
   const podcastActiveRef = useRef(false)
 
-  // Split-Screen PDF Viewer states
+  // Split-Screen PDF Viewer
   const [viewerOpen, setViewerOpen] = useState(false)
   const [viewerDocId, setViewerDocId] = useState(null)
   const [viewerPage, setViewerPage] = useState(1)
   const [viewerBlobUrl, setViewerBlobUrl] = useState('')
   const [viewerLoading, setViewerLoading] = useState(false)
+
+  // Context-Aware Smart Tools
+  const [docCategory, setDocCategory] = useState('')
+  const [recommendedTools, setRecommendedTools] = useState([])
+  const [runningToolId, setRunningToolId] = useState(null)
+  const [smartToolResult, setSmartToolResult] = useState(null)
 
   const fileRef = useRef(null)
   const bottomRef = useRef(null)
@@ -547,6 +746,8 @@ function App() {
       return ''
     })
     setViewerDocId(null)
+    setRecommendedTools([])
+    setSmartToolResult(null)
     setError('')
     setNotice('')
   }, [stopAllSpeech])
@@ -573,6 +774,37 @@ function App() {
     const timer = setInterval(loadDocuments, 2200)
     return () => clearInterval(timer)
   }, [token, documents, loadDocuments])
+
+  // Auto-detect context-appropriate Smart Tools whenever active ready documents change
+  const activeReadyKey = documents
+    .filter(d => activeDocIds.includes(d.document_id) && d.status === 'completed')
+    .map(d => d.document_id)
+    .sort()
+    .join(',')
+
+  useEffect(() => {
+    if (!token || !activeReadyKey) {
+      setRecommendedTools([])
+      setDocCategory('')
+      return
+    }
+    const ids = activeReadyKey.split(',')
+    let cancelled = false
+    api('/documents/smart-tools/detect', {
+      method: 'POST',
+      body: JSON.stringify({ document_ids: ids }),
+    }, token)
+      .then(res => {
+        if (!cancelled) {
+          setDocCategory(res.doc_type || '')
+          setRecommendedTools(res.recommended_tools || [])
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setRecommendedTools(['mind_map', 'blind_spot'])
+      })
+    return () => { cancelled = true }
+  }, [token, activeReadyKey])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -615,6 +847,23 @@ function App() {
     }
   }, [activeDocIds, token, viewerBlobUrl, viewerDocId])
 
+  async function handleRunSmartTool(toolId) {
+    if (!activeDocIds.length || runningToolId) return
+    setRunningToolId(toolId)
+    setError('')
+    try {
+      const res = await api('/documents/smart-tools/run', {
+        method: 'POST',
+        body: JSON.stringify({ document_ids: activeDocIds, tool_id: toolId }),
+      }, token)
+      setSmartToolResult(res)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setRunningToolId(null)
+    }
+  }
+
   async function loadHistory(documentId) {
     try {
       setMessages(await api(`/documents/${documentId}/history?limit=100&offset=0`, {}, token))
@@ -629,6 +878,7 @@ function App() {
     setPodcastDialogue([])
     setViewerOpen(false)
     setViewerDocId(null)
+    setSmartToolResult(null)
     setActiveDocIds([doc.document_id])
     setMobileMenuOpen(false)
     setError('')
@@ -642,6 +892,7 @@ function App() {
     stopAllSpeech()
     setPodcastOpen(false)
     setPodcastDialogue([])
+    setSmartToolResult(null)
     setActiveDocIds(prev => (prev.includes(docId) ? prev.filter(id => id !== docId) : [...prev, docId]))
   }
 
@@ -657,6 +908,7 @@ function App() {
     setPodcastDialogue([])
     setViewerOpen(false)
     setViewerDocId(null)
+    setSmartToolResult(null)
     setUploading(true)
     setMobileMenuOpen(false)
     setError('')
@@ -716,7 +968,6 @@ function App() {
     }
   }
 
-  // Reliable Voice Input via MediaRecorder + Backend Gemini Transcription
   async function toggleVoiceInput() {
     if (listening) {
       mediaRecorderRef.current?.stop()
@@ -870,9 +1121,9 @@ function App() {
     }
   }
 
-  async function sendQuestion(e) {
+  async function sendQuestion(e, overrideQuery = null) {
     e?.preventDefault()
-    const query = question.trim()
+    const query = (overrideQuery !== null ? overrideQuery : question).trim()
     if (!query || !activeDocIds.length || sending) return
     if (listening) {
       mediaRecorderRef.current?.stop()
@@ -1082,7 +1333,11 @@ function App() {
             </button>
             <div className="topbar-title-wrap">
               <span className="eyebrow">
-                {activeDocs.length > 1 ? `MULTI-PDF WORKSPACE · ${activeDocs.length} FILES` : 'DOCUMENT WORKSPACE'}
+                {docCategory
+                  ? `${docCategory.toUpperCase()}${activeDocs.length > 1 ? ` · ${activeDocs.length} FILES` : ''}`
+                  : activeDocs.length > 1
+                  ? `MULTI-PDF WORKSPACE · ${activeDocs.length} FILES`
+                  : 'DOCUMENT WORKSPACE'}
               </span>
               <h2>{workspaceTitle}</h2>
             </div>
@@ -1114,6 +1369,31 @@ function App() {
             <span className="secure-label"><span /> <b className="secure-text">Private workspace</b></span>
           </div>
         </header>
+
+        {allReady && recommendedTools.length > 0 && (
+          <div className="smart-tools-strip">
+            <span className="smart-strip-label"><Sparkles size={13} /> SMART TOOLS</span>
+            {recommendedTools.map(toolId => {
+              const meta = SMART_TOOL_META[toolId]
+              if (!meta) return null
+              const Icon = meta.icon
+              const isBusy = runningToolId === toolId
+              return (
+                <button
+                  key={toolId}
+                  type="button"
+                  className="smart-tool-chip"
+                  disabled={Boolean(runningToolId)}
+                  onClick={() => handleRunSmartTool(toolId)}
+                  title={meta.desc}
+                >
+                  {isBusy ? <LoaderCircle className="spin" size={13} /> : <Icon size={13} />}
+                  <span>{meta.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
 
         {podcastOpen && podcastDialogue.length > 0 && (
           <div className="podcast-bar">
@@ -1165,9 +1445,9 @@ function App() {
             onDrop={handleDrop}
           >
             <div className="welcome-icon"><Sparkles size={27} /></div>
-            <p className="eyebrow">UNLIMITED MULTI-PDF &amp; OCR INTELLIGENCE</p>
+            <p className="eyebrow">HYBRID RAG · VISION OCR · CONTEXT-AWARE AI</p>
             <h1>Upload any PDF.<br /><em>Ask anything together.</em></h1>
-            <p className="welcome-copy">Select or drop multiple digital or scanned PDFs at once. DocuMind runs automatic Vision OCR, opens side-by-side citations, and answers by text or voice.</p>
+            <p className="welcome-copy">Select or drop multiple digital or scanned PDFs at once. DocuMind runs Hybrid Search, auto-detects relevant smart tools, and opens side-by-side citations.</p>
 
             <div className="dropzone" onClick={() => fileRef.current?.click()}>
               <UploadCloud size={26} />
@@ -1179,9 +1459,9 @@ function App() {
             </div>
 
             <div className="feature-row">
-              <span><CheckCircle2 size={15} /> Scanned PDF Vision OCR</span>
+              <span><CheckCircle2 size={15} /> Hybrid Search + Reranking</span>
+              <span><CheckCircle2 size={15} /> Context-Aware Smart Tools</span>
               <span><CheckCircle2 size={15} /> Split-Screen PDF Citations</span>
-              <span><CheckCircle2 size={15} /> Voice Q&amp;A &amp; Audio Podcast</span>
             </div>
           </section>
         ) : !allReady ? (
@@ -1226,7 +1506,7 @@ function App() {
                     </div>
                     <h2>{activeDocs.length > 1 ? `All ${activeDocs.length} documents are ready.` : 'Your document is ready.'}</h2>
                     <p>
-                      Ask by typing or voice. Click any cited page chip to jump directly to that page in the Split-Screen PDF Viewer.
+                      Ask by typing or voice, use the Smart Tools bar above for visual analysis, or click any cited page chip to verify in the PDF viewer.
                     </p>
                     <div className="suggestions">
                       <button onClick={() => setQuestion(activeDocs.length > 1 ? 'Summarize and compare the key points across all uploaded PDFs.' : 'Summarize this document in simple language.')}>
@@ -1390,8 +1670,17 @@ function App() {
             )}
           </div>
         )}
-        <footer className="footer-note">Powered by Gemini · Qdrant retrieval · Your documents stay scoped to your account</footer>
+        <footer className="footer-note">Powered by Gemini · Hybrid Qdrant retrieval · Your documents stay scoped to your account</footer>
       </main>
+
+      {smartToolResult && (
+        <SmartToolModal
+          result={smartToolResult}
+          onClose={() => setSmartToolResult(null)}
+          onAskFollowUp={q => sendQuestion(null, q)}
+          onJumpToPage={pg => openPdfAtPage(activeDocIds[0], pg)}
+        />
+      )}
 
       {profileOpen && user && (
         <ProfileModal

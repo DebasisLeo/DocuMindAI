@@ -26,7 +26,13 @@ from app.security import hash_password, verify_password, create_access_token
 from app.dependencies import get_current_user
 from client.rq_client import queue, redis_conn
 from queues.tasks import index_document_task, process_query_task
-from services.rag_service import delete_document_vectors, stream_answer_question, generate_podcast_script
+from services.rag_service import (
+    delete_document_vectors,
+    stream_answer_question,
+    generate_podcast_script,
+    detect_smart_tools,
+    run_smart_tool,
+)
 from services.storage_service import store_pdf, delete_stored_pdf, download_to_temp
 from services.email_service import generate_otp, send_otp_email
 
@@ -36,7 +42,7 @@ Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
 app = FastAPI(
     title="PDF RAG API",
     description="Multi-user asynchronous PDF RAG application",
-    version="3.3.0",
+    version="3.4.0",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -87,6 +93,11 @@ class MultiChatPayload(BaseModel):
 
 class PodcastPayload(BaseModel):
     document_ids: list[str] = Field(min_length=1, max_length=50)
+
+
+class SmartToolRunPayload(BaseModel):
+    document_ids: list[str] = Field(min_length=1, max_length=50)
+    tool_id: str = Field(min_length=1, max_length=40)
 
 
 def _user_summary(user: User) -> dict:
@@ -512,6 +523,43 @@ def chat_multi_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/documents/smart-tools/detect")
+def detect_document_tools(
+    payload: PodcastPayload,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    unique_ids = list(dict.fromkeys(payload.document_ids))
+    docs = (
+        db.query(Document)
+        .filter(Document.id.in_(unique_ids), Document.owner_id == current_user.id, Document.status == "completed")
+        .all()
+    )
+    if not docs:
+        return {"doc_type": "Document Workspace", "recommended_tools": []}
+    return detect_smart_tools([d.id for d in docs], current_user.id)
+
+
+@app.post("/documents/smart-tools/run")
+def execute_document_tool(
+    payload: SmartToolRunPayload,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    unique_ids = list(dict.fromkeys(payload.document_ids))
+    docs = (
+        db.query(Document)
+        .filter(Document.id.in_(unique_ids), Document.owner_id == current_user.id, Document.status == "completed")
+        .all()
+    )
+    if not docs:
+        raise HTTPException(status_code=400, detail="No completed PDFs available for this tool.")
+    try:
+        return run_smart_tool(payload.tool_id, [d.id for d in docs], current_user.id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Smart tool execution failed: {str(exc)[:300]}")
 
 
 @app.post("/documents/podcast")

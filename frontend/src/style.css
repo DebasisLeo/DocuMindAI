@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+@import url('[https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap](https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap)');
 
 :root {
   font-family: 'DM Sans', sans-serif;
@@ -416,6 +416,202 @@ button {
   cursor: wait;
 }
 
+/* Context-Aware Smart Tools Bar & Modal */
+.smart-tools-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 36px;
+  border-bottom: 1px solid #1e283b;
+  background: rgba(15, 22, 36, 0.72);
+}
+
+.smart-strip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.1px;
+  color: #8f9db5;
+  margin-right: 4px;
+}
+
+.smart-strip-label svg {
+  color: #a78bfa;
+}
+
+.smart-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 20px;
+  border: 1px solid #354361;
+  background: #172135;
+  color: #d3dcf0;
+  font-size: 12px;
+  font-weight: 600;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+
+.smart-tool-chip:hover:not(:disabled) {
+  border-color: #8b6ce0;
+  background: #222042;
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+
+.smart-tool-chip:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.smart-modal-card {
+  width: min(740px, 100%);
+  max-height: 86vh;
+  overflow-y: auto;
+  position: relative;
+}
+
+.smart-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mindmap-center {
+  text-align: center;
+  padding: 12px 18px;
+  border-radius: 12px;
+  background: linear-gradient(120deg, #432e7d, #252954);
+  border: 1px solid #7658cc;
+  font: 700 15px Manrope, sans-serif;
+  color: #ffffff;
+}
+
+.mindmap-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.smart-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.smart-card-item {
+  padding: 14px;
+  border-radius: 12px;
+  background: #0f1725;
+  border: 1px solid #28344c;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.smart-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.smart-card-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #b7c3d8;
+}
+
+.subtopic-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.subtopic-pill {
+  border: 1px solid #38335c;
+  background: #1d1b36;
+  color: #c7b8ff;
+  border-radius: 16px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.subtopic-pill:hover {
+  border-color: #8f72e4;
+  color: #ffffff;
+}
+
+.mini-page-btn {
+  border: 1px solid #3c365e;
+  background: #211e38;
+  color: #c7b7ff;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.smart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.muted-small {
+  font-size: 12px;
+  color: #8c9ab2;
+}
+
+.smart-task-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: #edf2fb;
+}
+
+.priority-tag {
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 12px;
+  background: rgba(139, 108, 224, 0.2);
+  color: #cbbaff;
+}
+
+.priority-tag.high {
+  background: rgba(239, 115, 115, 0.2);
+  color: #ffaaaa;
+}
+
+.priority-tag.low {
+  background: rgba(77, 214, 162, 0.16);
+  color: #8be6c2;
+}
+
+.deadline-tag {
+  font-size: 12px;
+  color: #edc57d;
+  font-weight: 600;
+}
+
+.verdict-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #182236;
+  border-left: 3px solid #8b6ce0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #dbe3f3;
+}
+
 /* Audio Podcast Player Bar */
 .podcast-bar {
   margin: 12px 36px 0;
@@ -788,7 +984,7 @@ button {
   display: flex;
   flex-direction: column;
   min-height: 220px;
-  max-height: calc(100dvh - 210px);
+  max-height: calc(100dvh - 245px);
   overflow-y: auto;
 }
 
@@ -1515,6 +1711,10 @@ button {
     height: 66px;
   }
 
+  .smart-tools-strip {
+    padding: 8px 16px;
+  }
+
   .topbar h2 {
     font-size: 14px;
   }
@@ -1545,7 +1745,7 @@ button {
   }
 
   .chat-area {
-    max-height: calc(100dvh - 196px);
+    max-height: calc(100dvh - 225px);
   }
 
   .messages {
@@ -1571,8 +1771,9 @@ button {
 
 @media (max-width: 480px) {
   .auth-card,
-  .profile-modal-card {
-    padding: 26px 20px;
+  .profile-modal-card,
+  .smart-modal-card {
+    padding: 24px 18px;
     border-radius: 16px;
   }
 
