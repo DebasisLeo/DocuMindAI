@@ -473,7 +473,7 @@ function AuthScreen({ onAuth }) {
                 type="email"
                 value={email}
                 onChange={e => setEmail(e.target.value)}
-                placeholder="you@example.com"
+                placeholder="you@gmail.com"
                 required
               />
             </label>
