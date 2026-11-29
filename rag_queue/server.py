@@ -32,7 +32,7 @@ Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
 app = FastAPI(
     title="PDF RAG API",
     description="Multi-user asynchronous PDF RAG application",
-    version="3.0.0",
+    version="3.1.0",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -74,6 +74,11 @@ class ProfileUpdatePayload(BaseModel):
 
 class ChatPayload(BaseModel):
     query: str = Field(min_length=1, max_length=8000)
+
+
+class MultiChatPayload(BaseModel):
+    query: str = Field(min_length=1, max_length=8000)
+    document_ids: list[str] = Field(min_length=1, max_length=50)
 
 
 def _user_summary(user: User) -> dict:
@@ -401,6 +406,85 @@ def chat_stream(
 
     return StreamingResponse(
         event_stream(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/documents/chat-multi/stream")
+def chat_multi_stream(
+    payload: MultiChatPayload,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    unique_ids = list(dict.fromkeys(payload.document_ids))
+    docs = (
+        db.query(Document)
+        .filter(Document.id.in_(unique_ids), Document.owner_id == current_user.id)
+        .all()
+    )
+    if not docs:
+        raise HTTPException(status_code=404, detail="No matching documents found")
+
+    not_ready = [d.filename for d in docs if d.status != "completed"]
+    if not_ready:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Some PDFs are still processing: {', '.join(not_ready[:3])}",
+        )
+
+    query = payload.query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query cannot be empty")
+
+    primary_doc_id = unique_ids[0]
+    previous = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.document_id == primary_doc_id, ChatMessage.owner_id == current_user.id)
+        .order_by(ChatMessage.created_at.desc())
+        .limit(6)
+        .all()
+    )
+    history_context = [{"role": item.role, "content": item.content} for item in reversed(previous)]
+
+    db.add(ChatMessage(
+        id=str(uuid.uuid4()),
+        document_id=primary_doc_id,
+        owner_id=current_user.id,
+        role="user",
+        content=query,
+    ))
+    db.commit()
+    owner_id = current_user.id
+
+    def event_stream() -> Iterator[str]:
+        full_answer = ""
+        sources = []
+        stream_db = SessionLocal()
+        try:
+            for event in stream_answer_question(query, unique_ids, owner_id, history_context):
+                if event["type"] == "sources":
+                    sources = event.get("sources", [])
+                elif event["type"] == "token":
+                    full_answer += event.get("content", "")
+                yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+            stream_db.add(ChatMessage(
+                id=str(uuid.uuid4()),
+                document_id=primary_doc_id,
+                owner_id=owner_id,
+                role="assistant",
+                content=full_answer,
+                sources_json=json.dumps(sources, ensure_ascii=False),
+            ))
+            stream_db.commit()
+        except Exception as exc:
+            stream_db.rollback()
+            yield "data: " + json.dumps({"type": "error", "message": str(exc)[:500]}) + "\n\n"
+        finally:
+            stream_db.close()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
 

@@ -215,8 +215,8 @@ function AuthScreen({ onAuth }) {
   }
 
   const subtitles = {
-    login: 'Upload a PDF, ask questions, and get answers grounded in your document.',
-    register: 'Create an account to start chatting with your documents.',
+    login: 'Upload PDFs, ask questions, and get answers grounded in your documents.',
+    register: 'Create an account to start chatting with multiple documents.',
     verify: `Enter the 6-digit code sent to ${email || 'your email'}.`,
     forgot: 'Enter your registered email to receive a 6-digit reset code.',
     reset: `Enter the 6-digit code sent to ${email} and choose a new password.`,
@@ -475,7 +475,8 @@ function App() {
   const [profileOpen, setProfileOpen] = useState(false)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [documents, setDocuments] = useState([])
-  const [selected, setSelected] = useState(null)
+  // Array of document_ids currently active in the chat session
+  const [activeDocIds, setActiveDocIds] = useState([])
   const [messages, setMessages] = useState([])
   const [question, setQuestion] = useState('')
   const [uploading, setUploading] = useState(false)
@@ -483,9 +484,6 @@ function App() {
   const [copiedId, setCopiedId] = useState(null)
   const [sending, setSending] = useState(false)
   const [notice, setNotice] = useState('')
-  const [activeJobId, setActiveJobId] = useState(null)
-  const [jobProgress, setJobProgress] = useState(0)
-  const [jobStage, setJobStage] = useState('queued')
   const [error, setError] = useState('')
   const fileRef = useRef(null)
   const bottomRef = useRef(null)
@@ -497,10 +495,8 @@ function App() {
     setProfileOpen(false)
     setMobileMenuOpen(false)
     setDocuments([])
-    setSelected(null)
+    setActiveDocIds([])
     setMessages([])
-    setActiveJobId(null)
-    setJobProgress(0)
     setError('')
     setNotice('')
   }, [])
@@ -508,7 +504,8 @@ function App() {
   const loadDocuments = useCallback(async () => {
     if (!token) return
     try {
-      setDocuments(await api('/documents', {}, token))
+      const list = await api('/documents', {}, token)
+      setDocuments(list)
     } catch (err) {
       if (err.message.toLowerCase().includes('token') || err.message.toLowerCase().includes('auth')) logout()
       else setError(err.message)
@@ -521,39 +518,10 @@ function App() {
     loadDocuments()
   }, [token, loadDocuments, logout])
 
-  useEffect(() => {
-    if (!token || !activeJobId) return
-    let stopped = false
-    const poll = async () => {
-      try {
-        const job = await api(`/jobs/${activeJobId}`, {}, token)
-        if (stopped) return
-        setJobProgress(job.progress ?? 0)
-        setJobStage(job.stage || job.status)
-        if (job.status === 'finished' || job.status === 'failed') {
-          setActiveJobId(null)
-          await loadDocuments()
-          if (job.status === 'failed') setError(job.error || 'PDF indexing failed.')
-          else setNotice('Your PDF is ready. You can start asking questions.')
-        }
-      } catch (err) {
-        if (!stopped) {
-          setActiveJobId(null)
-          setError(err.message)
-        }
-      }
-    }
-    poll()
-    const timer = setInterval(poll, 1500)
-    return () => {
-      stopped = true
-      clearInterval(timer)
-    }
-  }, [token, activeJobId, loadDocuments])
-
+  // Poll while any document in the library is queued or processing
   useEffect(() => {
     if (!token || !documents.some(d => ['queued', 'processing'].includes(d.status))) return
-    const timer = setInterval(loadDocuments, 2500)
+    const timer = setInterval(loadDocuments, 2200)
     return () => clearInterval(timer)
   }, [token, documents, loadDocuments])
 
@@ -569,8 +537,8 @@ function App() {
     }
   }
 
-  async function selectDocument(doc) {
-    setSelected(doc)
+  async function selectSingleDocument(doc) {
+    setActiveDocIds([doc.document_id])
     setMobileMenuOpen(false)
     setError('')
     setNotice('')
@@ -578,34 +546,60 @@ function App() {
     else setMessages([])
   }
 
-  async function uploadFile(file) {
-    if (!file) return
-    if (!file.name.toLowerCase().endsWith('.pdf')) {
-      setError('Please choose a PDF file.')
+  function toggleDocumentInChat(docId, e) {
+    e.stopPropagation()
+    setActiveDocIds(prev => {
+      if (prev.includes(docId)) {
+        return prev.filter(id => id !== docId)
+      }
+      return [...prev, docId]
+    })
+  }
+
+  async function uploadFiles(fileList) {
+    const files = Array.from(fileList || []).filter(f => f.name.toLowerCase().endsWith('.pdf'))
+    if (!files.length) {
+      setError('Please choose one or more valid PDF files.')
       return
     }
-    const form = new FormData()
-    form.append('file', file)
+
     setUploading(true)
     setMobileMenuOpen(false)
     setError('')
-    setNotice('Uploading PDF…')
-    try {
-      const result = await api('/documents/upload', { method: 'POST', body: form }, token)
-      setNotice('PDF uploaded. Indexing has started in the background.')
-      await loadDocuments()
-      const newDoc = { document_id: result.document_id, filename: result.filename, status: 'queued', chunk_count: 0 }
-      setSelected(newDoc)
+    const newIds = []
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i]
+      setNotice(
+        files.length === 1
+          ? `Uploading ${file.name}…`
+          : `Uploading (${i + 1}/${files.length}): ${file.name}…`
+      )
+      try {
+        const form = new FormData()
+        form.append('file', file)
+        const result = await api('/documents/upload', { method: 'POST', body: form }, token)
+        newIds.push(result.document_id)
+      } catch (err) {
+        setError(`Failed on "${file.name}": ${err.message}`)
+      }
+    }
+
+    await loadDocuments()
+    setUploading(false)
+    if (fileRef.current) fileRef.current.value = ''
+
+    if (newIds.length > 0) {
+      // Automatically activate all newly uploaded PDFs together in the chat session
+      setActiveDocIds(newIds)
       setMessages([])
-      setActiveJobId(result.job_id)
-      setJobProgress(0)
-      setJobStage('queued')
-    } catch (err) {
-      setError(err.message)
+      setNotice(
+        newIds.length === 1
+          ? 'PDF uploaded. Indexing in background…'
+          : `${newIds.length} PDFs uploaded together. Indexing in background…`
+      )
+    } else {
       setNotice('')
-    } finally {
-      setUploading(false)
-      if (fileRef.current) fileRef.current.value = ''
     }
   }
 
@@ -613,8 +607,9 @@ function App() {
     e.preventDefault()
     setDragging(false)
     if (uploading) return
-    const file = e.dataTransfer.files?.[0]
-    if (file) uploadFile(file)
+    if (e.dataTransfer.files?.length) {
+      uploadFiles(e.dataTransfer.files)
+    }
   }
 
   async function copyAnswer(id, content) {
@@ -631,18 +626,30 @@ function App() {
   async function sendQuestion(e) {
     e?.preventDefault()
     const query = question.trim()
-    if (!query || !selected || sending) return
+    if (!query || !activeDocIds.length || sending) return
     setQuestion('')
     setSending(true)
     setError('')
+
     const userMessage = { id: `local-${Date.now()}`, role: 'user', content: query, sources: [] }
     const assistantId = `assistant-${Date.now()}`
     setMessages(prev => [...prev, userMessage, { id: assistantId, role: 'assistant', content: '', sources: [], streaming: true }])
+
+    const isMulti = activeDocIds.length > 1
+    const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
+    const url = isMulti
+      ? `${baseUrl}/documents/chat-multi/stream`
+      : `${baseUrl}/documents/${activeDocIds[0]}/chat/stream`
+
+    const bodyPayload = isMulti
+      ? { query, document_ids: activeDocIds }
+      : { query }
+
     try {
-      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'}/documents/${selected.document_id}/chat/stream`, {
+      const response = await fetch(url, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query }),
+        body: JSON.stringify(bodyPayload),
       })
       if (!response.ok) {
         const data = await response.json().catch(() => ({}))
@@ -668,7 +675,7 @@ function App() {
         }
       }
       setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, streaming: false } : m))
-      await loadHistory(selected.document_id)
+      await loadHistory(activeDocIds[0])
     } catch (err) {
       setError(err.message)
       setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, content: m.content || 'I could not complete this request.', streaming: false } : m))
@@ -681,8 +688,8 @@ function App() {
     if (!window.confirm(`Delete "${doc.filename}" and its indexed content?`)) return
     try {
       await api(`/documents/${doc.document_id}`, { method: 'DELETE' }, token)
-      if (selected?.document_id === doc.document_id) {
-        setSelected(null)
+      setActiveDocIds(prev => prev.filter(id => id !== doc.document_id))
+      if (activeDocIds.length === 1 && activeDocIds[0] === doc.document_id) {
         setMessages([])
       }
       await loadDocuments()
@@ -703,7 +710,19 @@ function App() {
     )
   }
 
-  const current = documents.find(d => d.document_id === selected?.document_id) || selected
+  const activeDocs = documents.filter(d => activeDocIds.includes(d.document_id))
+  const hasSelection = activeDocIds.length > 0
+  const allReady = activeDocs.length > 0 && activeDocs.every(d => d.status === 'completed')
+  const anyFailed = activeDocs.some(d => d.status === 'failed')
+  const failedDoc = activeDocs.find(d => d.status === 'failed')
+  const completedCount = activeDocs.filter(d => d.status === 'completed').length
+
+  const workspaceTitle = !hasSelection
+    ? 'Your PDF workspace'
+    : activeDocs.length === 1
+    ? activeDocs[0].filename
+    : `${activeDocs.length} PDFs selected (${activeDocs[0]?.filename || ''} + ${activeDocs.length - 1} more)`
+
   const displayName = user?.full_name || user?.email?.split('@')[0] || 'Signed in'
 
   return (
@@ -733,24 +752,46 @@ function App() {
         </div>
 
         <button className="new-doc" onClick={() => fileRef.current?.click()} disabled={uploading}>
-          <Plus size={17} /> New document
+          <Plus size={17} /> Upload PDFs
         </button>
-        <input ref={fileRef} type="file" accept="application/pdf,.pdf" hidden onChange={e => uploadFile(e.target.files?.[0])} />
-        <div className="side-label">YOUR LIBRARY <span>{documents.length}</span></div>
-        <div className="document-list">
-          {documents.map(doc => (
-            <div key={doc.document_id} className={`document-item ${selected?.document_id === doc.document_id ? 'active' : ''}`}>
-              <button className="document-select" onClick={() => selectDocument(doc)}>
-                <FileText size={17} /><span className="document-name">{doc.filename}</span>
-              </button>
-              <span className={`status-dot ${doc.status}`} title={doc.status} />
-              <button className="delete-doc" title="Delete document" onClick={() => deleteDocument(doc)}>
-                <Trash2 size={14} />
-              </button>
-            </div>
-          ))}
-          {!documents.length && <p className="empty-library">Your uploaded PDFs will appear here.</p>}
+        <input
+          ref={fileRef}
+          type="file"
+          accept="application/pdf,.pdf"
+          multiple
+          hidden
+          onChange={e => uploadFiles(e.target.files)}
+        />
+
+        <div className="side-label">
+          YOUR LIBRARY <span>{activeDocIds.length > 1 ? `${activeDocIds.length} active · ` : ''}{documents.length}</span>
         </div>
+
+        <div className="document-list">
+          {documents.map(doc => {
+            const isChecked = activeDocIds.includes(doc.document_id)
+            return (
+              <div key={doc.document_id} className={`document-item ${isChecked ? 'active' : ''}`}>
+                <input
+                  type="checkbox"
+                  checked={isChecked}
+                  onChange={e => toggleDocumentInChat(doc.document_id, e)}
+                  title="Include/exclude this PDF in current chat"
+                  style={{ accentColor: '#8b6ce0', cursor: 'pointer', flexShrink: 0 }}
+                />
+                <button className="document-select" onClick={() => selectSingleDocument(doc)}>
+                  <FileText size={16} /><span className="document-name">{doc.filename}</span>
+                </button>
+                <span className={`status-dot ${doc.status}`} title={doc.status} />
+                <button className="delete-doc" title="Delete document" onClick={() => deleteDocument(doc)}>
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            )
+          })}
+          {!documents.length && <p className="empty-library">Upload one or multiple PDFs at once to start chatting.</p>}
+        </div>
+
         <div className="sidebar-bottom">
           <div
             className="user-chip"
@@ -784,8 +825,10 @@ function App() {
               <Menu size={20} />
             </button>
             <div className="topbar-title-wrap">
-              <span className="eyebrow">DOCUMENT WORKSPACE</span>
-              <h2>{current?.filename || 'Your PDF workspace'}</h2>
+              <span className="eyebrow">
+                {activeDocs.length > 1 ? `MULTI-PDF WORKSPACE · ${activeDocs.length} FILES` : 'DOCUMENT WORKSPACE'}
+              </span>
+              <h2>{workspaceTitle}</h2>
             </div>
           </div>
           <div className="topbar-right">
@@ -801,7 +844,7 @@ function App() {
           </div>
         )}
 
-        {!current ? (
+        {!hasSelection ? (
           <section
             className={`welcome-area ${dragging ? 'dragging' : ''}`}
             onDragOver={e => { e.preventDefault(); setDragging(true) }}
@@ -809,38 +852,44 @@ function App() {
             onDrop={handleDrop}
           >
             <div className="welcome-icon"><Sparkles size={27} /></div>
-            <p className="eyebrow">MEET YOUR DOCUMENT ASSISTANT</p>
-            <h1>Understand any PDF.<br /><em>Ask anything.</em></h1>
-            <p className="welcome-copy">Upload a research paper, report, manual, or book. DocuMind will index it and let you explore its content through conversation.</p>
+            <p className="eyebrow">UNLIMITED MULTI-PDF INTELLIGENCE</p>
+            <h1>Upload multiple PDFs.<br /><em>Ask anything together.</em></h1>
+            <p className="welcome-copy">Select or drop as many research papers, reports, or notes as you want at once. DocuMind indexes them together and answers across all files.</p>
 
             <div className="dropzone" onClick={() => fileRef.current?.click()}>
               <UploadCloud size={26} />
-              <div className="dropzone-title">{dragging ? 'Drop your PDF here' : 'Drag & drop a PDF here, or browse'}</div>
-              <div className="dropzone-sub">Supports searchable PDFs up to 25 MB</div>
+              <div className="dropzone-title">{dragging ? 'Drop your PDFs here' : 'Drag & drop multiple PDFs here, or browse'}</div>
+              <div className="dropzone-sub">Select 1 or many PDFs at once (up to 25 MB each)</div>
               <button type="button" className="primary upload-cta" disabled={uploading}>
-                <FileUp size={17} />{uploading ? 'Uploading…' : 'Choose PDF file'}
+                <FileUp size={17} />{uploading ? 'Uploading…' : 'Choose PDF files'}
               </button>
             </div>
 
             <div className="feature-row">
-              <span><CheckCircle2 size={15} /> Source page references</span>
+              <span><CheckCircle2 size={15} /> Multi-PDF cross-search</span>
+              <span><CheckCircle2 size={15} /> File &amp; page citations</span>
               <span><CheckCircle2 size={15} /> Private documents</span>
-              <span><CheckCircle2 size={15} /> AI-powered answers</span>
             </div>
           </section>
-        ) : current.status !== 'completed' ? (
+        ) : !allReady ? (
           <section className="processing-area">
             <div className="processing-icon"><LoaderCircle className="spin" size={30} /></div>
-            <h2>{current.status === 'failed' ? 'Indexing failed' : 'Preparing your document'}</h2>
-            <p>{current.status === 'failed' ? (current.error || 'Please upload the PDF again or check the server logs.') : 'Your PDF is being split, embedded, and indexed. You can chat as soon as processing finishes.'}</p>
+            <h2>{anyFailed ? 'Indexing failed' : `Preparing ${activeDocs.length} document${activeDocs.length > 1 ? 's' : ''}`}</h2>
+            <p>
+              {anyFailed
+                ? (failedDoc?.error || 'One of the PDFs failed to index. Delete the failed file or re-upload.')
+                : `Indexed ${completedCount} of ${activeDocs.length} PDFs. You can chat across all of them as soon as processing finishes.`}
+            </p>
             <div className="progress-track">
               <span
-                className={current.status === 'failed' ? 'failed' : ''}
-                style={{ width: current.status === 'failed' ? '100%' : `${Math.max(jobProgress, 5)}%`, animation: activeJobId ? 'none' : undefined }}
+                className={anyFailed ? 'failed' : ''}
+                style={{
+                  width: anyFailed ? '100%' : `${Math.max(15, Math.round((completedCount / Math.max(1, activeDocs.length)) * 100))}%`,
+                }}
               />
             </div>
-            <span className={`status-pill ${current.status}`}>
-              {activeJobId ? `${jobStage.replaceAll('_', ' ')} · ${jobProgress}%` : current.status}
+            <span className={`status-pill ${anyFailed ? 'failed' : 'processing'}`}>
+              {anyFailed ? 'failed' : `${completedCount} / ${activeDocs.length} ready`}
             </span>
           </section>
         ) : (
@@ -848,13 +897,29 @@ function App() {
             <section className="chat-area">
               {!messages.length ? (
                 <div className="chat-empty">
-                  <div className="doc-badge"><FileText size={19} /><span>{current.filename}</span></div>
-                  <h2>Your document is ready.</h2>
-                  <p>Ask a question about the PDF. Answers include source page references when available.</p>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', justifyContent: 'center' }}>
+                    {activeDocs.map(d => (
+                      <div className="doc-badge" key={d.document_id}>
+                        <FileText size={15} /><span>{d.filename}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <h2>{activeDocs.length > 1 ? `All ${activeDocs.length} documents are ready.` : 'Your document is ready.'}</h2>
+                  <p>
+                    {activeDocs.length > 1
+                      ? 'Ask a question across all selected PDFs at once. Answers cite the exact filename and page number.'
+                      : 'Ask a question about the PDF. Answers include source page references when available.'}
+                  </p>
                   <div className="suggestions">
-                    <button onClick={() => setQuestion('Summarize this document in simple language.')}>Summarize this document</button>
-                    <button onClick={() => setQuestion('What are the key findings?')}>What are the key findings?</button>
-                    <button onClick={() => setQuestion('List the most important concepts.')}>Important concepts</button>
+                    <button onClick={() => setQuestion(activeDocs.length > 1 ? 'Summarize and compare the key points across all uploaded PDFs.' : 'Summarize this document in simple language.')}>
+                      {activeDocs.length > 1 ? 'Summarize & compare all PDFs' : 'Summarize this document'}
+                    </button>
+                    <button onClick={() => setQuestion('What are the most important findings across these documents?')}>
+                      Key findings
+                    </button>
+                    <button onClick={() => setQuestion('List the main concepts and which document covers each.')}>
+                      Concepts by document
+                    </button>
                   </div>
                 </div>
               ) : (
@@ -902,10 +967,10 @@ function App() {
                             {msg.sources.map((s, i) => (
                               <span
                                 className="source-chip"
-                                key={`${s.chunk_id || i}-${s.page}`}
-                                title={s.snippet || `Page ${s.page}`}
+                                key={`${s.chunk_id || i}-${s.filename || ''}-${s.page}`}
+                                title={s.snippet || `${s.filename || 'PDF'} · Page ${s.page}`}
                               >
-                                <FileText size={12} /> Page {s.page}
+                                <FileText size={12} /> {activeDocs.length > 1 && s.filename ? `${s.filename} · ` : ''}Page {s.page}
                               </span>
                             ))}
                           </div>
@@ -922,7 +987,7 @@ function App() {
                 value={question}
                 onChange={e => setQuestion(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendQuestion() } }}
-                placeholder="Ask anything about this PDF…"
+                placeholder={activeDocs.length > 1 ? `Ask anything across all ${activeDocs.length} PDFs…` : 'Ask anything about this PDF…'}
                 rows={1}
                 disabled={sending}
               />
