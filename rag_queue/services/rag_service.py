@@ -1,3 +1,4 @@
+import ast
 import base64
 import json
 import re
@@ -61,6 +62,47 @@ def _ensure_collection(client: QdrantClient, vector_size: int) -> None:
             pass
 
 
+def _strip_json_fences(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+    return cleaned
+
+
+def _parse_llm_json(raw: Any) -> Any:
+    """Safely extract and parse JSON from an LLM response even if wrapped in prose or fences."""
+    if isinstance(raw, list):
+        raw = "".join(str(item.get("text", item)) if isinstance(item, dict) else str(item) for item in raw)
+    text = _strip_json_fences(str(raw))
+
+    obj_start, obj_end = text.find("{"), text.rfind("}")
+    arr_start, arr_end = text.find("["), text.rfind("]")
+
+    candidates = []
+    if obj_start != -1 and obj_end > obj_start:
+        candidates.append((obj_start, text[obj_start:obj_end + 1]))
+    if arr_start != -1 and arr_end > arr_start:
+        candidates.append((arr_start, text[arr_start:arr_end + 1]))
+    candidates.sort(key=lambda x: x[0])
+
+    for _, snippet in candidates:
+        try:
+            return json.loads(snippet)
+        except json.JSONDecodeError:
+            cleaned = re.sub(r",\s*([}\]])", r"\1", snippet)
+            try:
+                return json.loads(cleaned)
+            except json.JSONDecodeError:
+                try:
+                    return ast.literal_eval(cleaned)
+                except Exception:
+                    continue
+
+    return json.loads(text)
+
+
 def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
     """Use Gemini Multimodal Vision to extract page-by-page text from scanned/image PDFs."""
     pdf_bytes = Path(pdf_path).read_bytes()
@@ -68,11 +110,15 @@ def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
         raise ValueError("Scanned PDF exceeds 20 MB limit for Vision OCR.")
 
     b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
-    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.0)
+    llm = ChatGoogleGenerativeAI(
+        model=settings.gemini_chat_model,
+        temperature=0.0,
+        model_kwargs={"response_mime_type": "application/json"},
+    )
     prompt = (
         "Perform accurate OCR on every page of this scanned PDF document (preserve Bangla, English, or any language text). "
-        "Return ONLY a valid JSON array of objects, with no markdown fences or extra commentary. "
-        "Each object must have two keys: \"page\" (1-indexed integer page number) and \"text\" (all extracted text on that page)."
+        "Return ONLY a valid JSON array of objects with double-quoted keys. "
+        'Format: [{"page": 1, "text": "..."}]'
     )
     msg = HumanMessage(
         content=[
@@ -81,10 +127,7 @@ def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
         ]
     )
     response = _with_retries(lambda: llm.invoke([msg]))
-    raw = response.content if isinstance(response.content, str) else str(response.content)
-    cleaned = _strip_json_fences(raw)
-
-    pages_data = json.loads(cleaned)
+    pages_data = _parse_llm_json(response.content)
     ocr_docs: list[LCDocument] = []
     for item in pages_data:
         if isinstance(item, dict) and str(item.get("text", "")).strip():
@@ -96,15 +139,6 @@ def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
                 )
             )
     return ocr_docs
-
-
-def _strip_json_fences(raw: str) -> str:
-    cleaned = raw.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.strip("`")
-        if cleaned.lower().startswith("json"):
-            cleaned = cleaned[4:].strip()
-    return cleaned
 
 
 def index_pdf(
@@ -221,7 +255,6 @@ def retrieve_context(
         with_payload=True,
     )
 
-    # Hybrid Reranking: combine cosine similarity (78%) + exact keyword overlap (22%)
     scored_points = []
     for point in result.points:
         payload = point.payload or {}
@@ -323,20 +356,21 @@ def detect_smart_tools(document_ids: list[str], owner_id: str) -> dict[str, Any]
     prompt = (
         "Analyze these PDF excerpts and classify what kind of document(s) they are, then select ONLY the tools that truly make sense for this content.\n"
         "Available tool IDs:\n"
-        "- \"mind_map\": Best for textbooks, research papers, technical guides, history, or multi-concept study material.\n"
-        "- \"action_items\": Best for syllabi, meeting notes, project proposals, schedules, assignments, or manuals with tasks/dates.\n"
-        "- \"devils_advocate\": Best for research papers, business plans, legal contracts, essays, or persuasive proposals with arguments/claims.\n"
-        "- \"blind_spot\": Best for reports, proposals, CVs, study notes, or analyses where missing information or gaps matter.\n\n"
-        "Return ONLY valid JSON with keys:\n"
-        "\"doc_type\" (short 2-4 word category like \"Academic Research Paper\" or \"Course Syllabus\") and "
-        "\"recommended_tools\" (array of 2 to 4 relevant tool IDs from the list above).\n\n"
+        '- "mind_map": Best for textbooks, research papers, technical guides, history, or multi-concept study material.\n'
+        '- "action_items": Best for syllabi, meeting notes, project proposals, schedules, assignments, or manuals with tasks/dates.\n'
+        '- "devils_advocate": Best for research papers, business plans, legal contracts, essays, or persuasive proposals with arguments/claims.\n'
+        '- "blind_spot": Best for reports, proposals, CVs, study notes, or analyses where missing information or gaps matter.\n\n'
+        'Return ONLY valid JSON with double-quoted keys: {"doc_type": "Academic Research Paper", "recommended_tools": ["mind_map", "devils_advocate", "blind_spot"]}\n\n'
         "PDF EXCERPTS:\n" + "\n\n".join(context[:6])
     )
-    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.1)
+    llm = ChatGoogleGenerativeAI(
+        model=settings.gemini_chat_model,
+        temperature=0.1,
+        model_kwargs={"response_mime_type": "application/json"},
+    )
     response = llm.invoke([("human", prompt)])
-    raw = response.content if isinstance(response.content, str) else str(response.content)
     try:
-        parsed = json.loads(_strip_json_fences(raw))
+        parsed = _parse_llm_json(response.content)
         allowed = {"mind_map", "action_items", "devils_advocate", "blind_spot"}
         tools = [t for t in parsed.get("recommended_tools", []) if t in allowed]
         if not tools:
@@ -361,61 +395,48 @@ def run_smart_tool(tool_id: str, document_ids: list[str], owner_id: str) -> dict
         raise ValueError("No readable context found in the selected PDFs.")
 
     context_blob = "\n\n".join(context)
-    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.25)
+    llm = ChatGoogleGenerativeAI(
+        model=settings.gemini_chat_model,
+        temperature=0.2,
+        model_kwargs={"response_mime_type": "application/json"},
+    )
 
     if tool_id == "mind_map":
         prompt = (
             "Extract a structured Knowledge Graph / Mind Map from the PDF context.\n"
-            "Return ONLY valid JSON with:\n"
-            "- \"central_topic\": string (main subject)\n"
-            "- \"branches\": array of 4 to 7 objects, each with:\n"
-            "  - \"title\": string (concept/theme)\n"
-            "  - \"summary\": string (1-2 sentence explanation)\n"
-            "  - \"page\": integer or string (source page)\n"
-            "  - \"subtopics\": array of 2 to 4 short strings\n\n"
+            "Return ONLY valid JSON with double-quoted keys:\n"
+            '{"central_topic": "...", "branches": [{"title": "...", "summary": "...", "page": 1, "subtopics": ["...", "..."]}]}\n'
+            "- Include 4 to 7 branches and 2 to 4 subtopics per branch.\n\n"
             "PDF CONTEXT:\n" + context_blob
         )
     elif tool_id == "action_items":
         prompt = (
             "Extract all actionable tasks, deliverables, rules, and deadlines from the PDF context.\n"
-            "Return ONLY valid JSON with:\n"
-            "- \"items\": array of objects, each with:\n"
-            "  - \"task\": string (clear action item)\n"
-            "  - \"deadline\": string (date/time if mentioned, else \"No fixed date\")\n"
-            "  - \"owner\": string (person/role responsible if mentioned, else \"General\")\n"
-            "  - \"priority\": \"High\" | \"Medium\" | \"Low\"\n"
-            "  - \"page\": integer or string\n\n"
+            "Return ONLY valid JSON with double-quoted keys:\n"
+            '{"items": [{"task": "...", "deadline": "...", "owner": "...", "priority": "High", "page": 1}]}\n\n'
             "PDF CONTEXT:\n" + context_blob
         )
     elif tool_id == "devils_advocate":
         prompt = (
             "Act as a rigorous critical reviewer (Devil's Advocate). Challenge the claims, assumptions, methodology, or terms in the PDF context.\n"
-            "Return ONLY valid JSON with:\n"
-            "- \"overall_verdict\": string (2 sentence critical assessment)\n"
-            "- \"challenges\": array of 4 to 6 objects, each with:\n"
-            "  - \"claim\": string (what the document states or assumes)\n"
-            "  - \"critique\": string (why this could be flawed, risky, or unsubstantiated)\n"
-            "  - \"question_to_ask\": string (sharp follow-up question to test this claim)\n"
-            "  - \"page\": integer or string\n\n"
+            "Return ONLY valid JSON with double-quoted keys:\n"
+            '{"overall_verdict": "...", "challenges": [{"claim": "...", "critique": "...", "question_to_ask": "...", "page": 1}]}\n'
+            "- Include 4 to 6 challenges.\n\n"
             "PDF CONTEXT:\n" + context_blob
         )
     elif tool_id == "blind_spot":
         prompt = (
             "Identify what is MISSING, unaddressed, or incomplete (Blind Spots & Knowledge Gaps) in the PDF context relative to its topic.\n"
-            "Return ONLY valid JSON with:\n"
-            "- \"coverage_summary\": string (what the PDF covers well)\n"
-            "- \"gaps\": array of 4 to 6 objects, each with:\n"
-            "  - \"missing_topic\": string (what is absent or under-explained)\n"
-            "  - \"why_it_matters\": string (impact of this missing information)\n"
-            "  - \"suggested_question\": string (question to investigate further)\n\n"
+            "Return ONLY valid JSON with double-quoted keys:\n"
+            '{"coverage_summary": "...", "gaps": [{"missing_topic": "...", "why_it_matters": "...", "suggested_question": "..."}]}\n'
+            "- Include 4 to 6 gaps.\n\n"
             "PDF CONTEXT:\n" + context_blob
         )
     else:
         raise ValueError(f"Unknown smart tool: {tool_id}")
 
     response = llm.invoke([("human", prompt)])
-    raw = response.content if isinstance(response.content, str) else str(response.content)
-    data = json.loads(_strip_json_fences(raw))
+    data = _parse_llm_json(response.content)
     return {"tool_id": tool_id, "data": data, "sources": sources[:6]}
 
 
@@ -434,18 +455,19 @@ def generate_podcast_script(document_ids: list[str], owner_id: str) -> list[dict
         "Create an engaging, natural 2-minute podcast dialogue between two hosts named Alex and Maya "
         "discussing the key insights, findings, and takeaways from the provided PDF excerpts.\n"
         "Rules:\n"
-        "- Return ONLY a valid JSON array of objects, with no markdown fences or extra text.\n"
-        "- Each object must have exactly two keys: \"speaker\" (\"Alex\" or \"Maya\") and \"text\" (1 to 3 concise, conversational spoken sentences without markdown symbols, bullet points, or asterisks).\n"
+        '- Return ONLY a valid JSON array of objects with double-quoted keys: [{"speaker": "Alex", "text": "..."}, {"speaker": "Maya", "text": "..."}]\n'
+        "- Each text must be 1 to 3 concise, conversational spoken sentences without markdown symbols, bullet points, or asterisks.\n"
         "- Generate 8 to 12 dialogue turns total.\n"
         "- Base all facts strictly on the provided PDF context.\n\n"
         "PDF CONTEXT:\n" + "\n\n".join(context)
     )
-    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.4)
+    llm = ChatGoogleGenerativeAI(
+        model=settings.gemini_chat_model,
+        temperature=0.4,
+        model_kwargs={"response_mime_type": "application/json"},
+    )
     response = llm.invoke([("human", prompt)])
-    raw = response.content
-    if isinstance(raw, list):
-        raw = "".join(str(item.get("text", item)) if isinstance(item, dict) else str(item) for item in raw)
-    turns = json.loads(_strip_json_fences(str(raw)))
+    turns = _parse_llm_json(response.content)
     dialogue = []
     for item in turns:
         if isinstance(item, dict) and item.get("text"):
