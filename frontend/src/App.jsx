@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { api } from './api'
 import {
   BrainCircuit, FileText, FileUp, Send, LogOut, Trash2,
   LoaderCircle, CheckCircle2, AlertCircle, Plus, Sparkles, Camera, X, Pencil, Menu,
+  Copy, Check, UploadCloud, ShieldCheck,
 } from 'lucide-react'
 
 const TOKEN_KEY = 'documind_access_token'
@@ -40,6 +43,68 @@ function UserAvatar({ user, size = 32 }) {
   )
 }
 
+function OtpBoxes({ value, onChange, disabled }) {
+  const inputsRef = useRef([])
+  const digits = Array.from({ length: 6 }, (_, i) => value[i] || '')
+
+  function handleChange(index, raw) {
+    const clean = raw.replace(/\D/g, '')
+    if (!clean) {
+      const next = [...digits]
+      next[index] = ''
+      onChange(next.join(''))
+      return
+    }
+    const next = [...digits]
+    for (let i = 0; i < clean.length && index + i < 6; i++) {
+      next[index + i] = clean[i]
+    }
+    onChange(next.join(''))
+    const focusIndex = Math.min(5, index + clean.length)
+    inputsRef.current[focusIndex]?.focus()
+  }
+
+  function handleKeyDown(index, e) {
+    if (e.key === 'Backspace' && !digits[index] && index > 0) {
+      inputsRef.current[index - 1]?.focus()
+    } else if (e.key === 'ArrowLeft' && index > 0) {
+      inputsRef.current[index - 1]?.focus()
+    } else if (e.key === 'ArrowRight' && index < 5) {
+      inputsRef.current[index + 1]?.focus()
+    }
+  }
+
+  function handlePaste(e) {
+    e.preventDefault()
+    const pasted = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, 6)
+    if (pasted) {
+      onChange(pasted)
+      inputsRef.current[Math.min(5, pasted.length)]?.focus()
+    }
+  }
+
+  return (
+    <div className="otp-grid" onPaste={handlePaste}>
+      {digits.map((digit, i) => (
+        <input
+          key={i}
+          ref={el => (inputsRef.current[i] = el)}
+          type="text"
+          inputMode="numeric"
+          maxLength={6}
+          value={digit}
+          disabled={disabled}
+          onChange={e => handleChange(i, e.target.value)}
+          onKeyDown={e => handleKeyDown(i, e)}
+          className="otp-box"
+          aria-label={`Digit ${i + 1}`}
+          required={i === 0}
+        />
+      ))}
+    </div>
+  )
+}
+
 function AuthScreen({ onAuth }) {
   // modes: 'login' | 'register' | 'verify' | 'forgot' | 'reset'
   const [mode, setMode] = useState('login')
@@ -61,6 +126,10 @@ function AuthScreen({ onAuth }) {
 
   async function submit(e) {
     e.preventDefault()
+    if ((mode === 'verify' || mode === 'reset') && otp.length !== 6) {
+      setError('Please enter all 6 digits of your verification code.')
+      return
+    }
     setBusy(true)
     setError('')
     setInfo('')
@@ -77,7 +146,7 @@ function AuthScreen({ onAuth }) {
           body: JSON.stringify({ email, password, full_name: fullName }),
         })
         setOtp('')
-        setInfo(result.message || 'Verification code sent to your email.')
+        setInfo(result.message || 'Verification code sent to your email (check Spam if needed).')
         switchMode('verify', false)
       } else if (mode === 'verify') {
         const result = await api('/auth/verify-email', {
@@ -198,19 +267,10 @@ function AuthScreen({ onAuth }) {
           )}
 
           {(mode === 'verify' || mode === 'reset') && (
-            <label>
-              6-digit verification code
-              <input
-                type="text"
-                inputMode="numeric"
-                pattern="[0-9]{6}"
-                maxLength={6}
-                value={otp}
-                onChange={e => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="123456"
-                required
-              />
-            </label>
+            <div className="otp-field-group">
+              <span className="field-label">6-digit verification code</span>
+              <OtpBoxes value={otp} onChange={setOtp} disabled={busy} />
+            </div>
           )}
 
           {(mode === 'login' || mode === 'register' || mode === 'reset') && (
@@ -228,28 +288,15 @@ function AuthScreen({ onAuth }) {
           )}
 
           {mode === 'login' && (
-            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '-4px' }}>
-              <button
-                type="button"
-                onClick={() => switchMode('forgot')}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  padding: 0,
-                  fontSize: '13px',
-                  color: 'inherit',
-                  opacity: 0.8,
-                  textDecoration: 'underline',
-                  cursor: 'pointer',
-                }}
-              >
+            <div className="forgot-row">
+              <button type="button" className="text-link" onClick={() => switchMode('forgot')}>
                 Forgot password?
               </button>
             </div>
           )}
 
           {info && (
-            <div className="notice" style={{ margin: 0 }}>
+            <div className="notice inline-notice">
               <CheckCircle2 size={16} />
               <span>{info}</span>
             </div>
@@ -257,7 +304,7 @@ function AuthScreen({ onAuth }) {
           {error && (
             <div className="error-line">
               <AlertCircle size={16} />
-              {error}
+              <span>{error}</span>
             </div>
           )}
 
@@ -357,100 +404,31 @@ function ProfileModal({ user, token, onClose, onUpdated }) {
   }
 
   return (
-    <div
-      className="modal-backdrop"
-      onClick={onClose}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'rgba(0, 0, 0, 0.65)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: '16px',
-        zIndex: 1000,
-      }}
-    >
-      <div
-        className="auth-card profile-modal-card"
-        onClick={e => e.stopPropagation()}
-        style={{ position: 'relative', width: '100%', maxWidth: '420px', margin: 0 }}
-      >
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close profile"
-          style={{
-            position: 'absolute',
-            top: '16px',
-            right: '16px',
-            background: 'none',
-            border: 'none',
-            color: 'inherit',
-            cursor: 'pointer',
-            opacity: 0.7,
-            padding: '4px',
-          }}
-        >
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="auth-card profile-modal-card" onClick={e => e.stopPropagation()}>
+        <button type="button" className="modal-close" onClick={onClose} aria-label="Close profile">
           <X size={18} />
         </button>
 
         <p className="eyebrow">ACCOUNT PROFILE</p>
-        <h2 style={{ margin: '4px 0 16px' }}>Profile Summary</h2>
+        <h2 className="modal-title">Profile Summary</h2>
 
-        <div className="profile-header-row" style={{ display: 'flex', alignItems: 'center', gap: '14px', marginBottom: '18px' }}>
-          <UserAvatar user={{ ...user, full_name: fullName, avatar_url: avatarUrl }} size={60} />
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ fontWeight: 600, fontSize: '15px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {fullName || user?.email?.split('@')[0]}
-            </div>
-            <div className="muted" style={{ fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {user?.email}
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '8px' }}>
-              <button
-                type="button"
-                onClick={() => photoInputRef.current?.click()}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '5px',
-                  fontSize: '12px',
-                  padding: '5px 10px',
-                  borderRadius: '6px',
-                  border: '1px solid rgba(128,128,128,0.35)',
-                  background: 'transparent',
-                  color: 'inherit',
-                  cursor: 'pointer',
-                }}
-              >
+        <div className="profile-header-row">
+          <UserAvatar user={{ ...user, full_name: fullName, avatar_url: avatarUrl }} size={64} />
+          <div className="profile-meta">
+            <div className="profile-meta-name">{fullName || user?.email?.split('@')[0]}</div>
+            <div className="profile-meta-email">{user?.email}</div>
+            <div className="profile-photo-actions">
+              <button type="button" className="ghost-btn" onClick={() => photoInputRef.current?.click()}>
                 <Camera size={13} /> Change photo
               </button>
               {avatarUrl && (
-                <button
-                  type="button"
-                  onClick={() => setAvatarUrl('')}
-                  style={{
-                    fontSize: '12px',
-                    padding: '5px 10px',
-                    borderRadius: '6px',
-                    border: '1px solid rgba(128,128,128,0.35)',
-                    background: 'transparent',
-                    color: 'inherit',
-                    cursor: 'pointer',
-                  }}
-                >
+                <button type="button" className="ghost-btn danger" onClick={() => setAvatarUrl('')}>
                   Remove
                 </button>
               )}
             </div>
-            <input
-              ref={photoInputRef}
-              type="file"
-              accept="image/*"
-              hidden
-              onChange={handleImageSelect}
-            />
+            <input ref={photoInputRef} type="file" accept="image/*" hidden onChange={handleImageSelect} />
           </div>
         </div>
 
@@ -468,14 +446,16 @@ function ProfileModal({ user, token, onClose, onUpdated }) {
           </label>
 
           <label>
-            Email (verified)
-            <input type="email" value={user?.email || ''} disabled style={{ opacity: 0.7 }} />
+            <span className="verified-label">
+              Email <span className="verified-badge"><ShieldCheck size={12} /> Verified</span>
+            </span>
+            <input type="email" value={user?.email || ''} disabled style={{ opacity: 0.68 }} />
           </label>
 
           {err && (
             <div className="error-line">
               <AlertCircle size={16} />
-              {err}
+              <span>{err}</span>
             </div>
           )}
 
@@ -499,6 +479,8 @@ function App() {
   const [messages, setMessages] = useState([])
   const [question, setQuestion] = useState('')
   const [uploading, setUploading] = useState(false)
+  const [dragging, setDragging] = useState(false)
+  const [copiedId, setCopiedId] = useState(null)
   const [sending, setSending] = useState(false)
   const [notice, setNotice] = useState('')
   const [activeJobId, setActiveJobId] = useState(null)
@@ -624,6 +606,25 @@ function App() {
     } finally {
       setUploading(false)
       if (fileRef.current) fileRef.current.value = ''
+    }
+  }
+
+  function handleDrop(e) {
+    e.preventDefault()
+    setDragging(false)
+    if (uploading) return
+    const file = e.dataTransfer.files?.[0]
+    if (file) uploadFile(file)
+  }
+
+  async function copyAnswer(id, content) {
+    if (!content) return
+    try {
+      await navigator.clipboard.writeText(content)
+      setCopiedId(id)
+      setTimeout(() => setCopiedId(prev => (prev === id ? null : prev)), 1800)
+    } catch {
+      setError('Could not copy text to clipboard.')
     }
   }
 
@@ -760,7 +761,7 @@ function App() {
             title="Edit profile name & photo"
             style={{ cursor: 'pointer' }}
           >
-            <UserAvatar user={user} size={32} />
+            <UserAvatar user={user} size={34} />
             <div className="user-chip-info">
               <div className="user-chip-name">{displayName}</div>
               <div className="user-chip-email">{user?.email || ''}</div>
@@ -801,14 +802,26 @@ function App() {
         )}
 
         {!current ? (
-          <section className="welcome-area">
+          <section
+            className={`welcome-area ${dragging ? 'dragging' : ''}`}
+            onDragOver={e => { e.preventDefault(); setDragging(true) }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={handleDrop}
+          >
             <div className="welcome-icon"><Sparkles size={27} /></div>
             <p className="eyebrow">MEET YOUR DOCUMENT ASSISTANT</p>
             <h1>Understand any PDF.<br /><em>Ask anything.</em></h1>
             <p className="welcome-copy">Upload a research paper, report, manual, or book. DocuMind will index it and let you explore its content through conversation.</p>
-            <button className="primary upload-cta" onClick={() => fileRef.current?.click()} disabled={uploading}>
-              <FileUp size={18} />{uploading ? 'Uploading…' : 'Upload a PDF'}
-            </button>
+
+            <div className="dropzone" onClick={() => fileRef.current?.click()}>
+              <UploadCloud size={26} />
+              <div className="dropzone-title">{dragging ? 'Drop your PDF here' : 'Drag & drop a PDF here, or browse'}</div>
+              <div className="dropzone-sub">Supports searchable PDFs up to 25 MB</div>
+              <button type="button" className="primary upload-cta" disabled={uploading}>
+                <FileUp size={17} />{uploading ? 'Uploading…' : 'Choose PDF file'}
+              </button>
+            </div>
+
             <div className="feature-row">
               <span><CheckCircle2 size={15} /> Source page references</span>
               <span><CheckCircle2 size={15} /> Private documents</span>
@@ -852,15 +865,46 @@ function App() {
                         {msg.role === 'assistant' ? <BrainCircuit size={17} /> : <UserAvatar user={user} size={28} />}
                       </div>
                       <div className="message-body">
-                        <div className="message-author">
-                          {msg.role === 'assistant' ? 'DocuMind' : displayName} {msg.streaming && <span className="typing">Thinking…</span>}
+                        <div className="message-header">
+                          <div className="message-author">
+                            {msg.role === 'assistant' ? 'DocuMind' : displayName}{' '}
+                            {msg.streaming && <span className="typing">Thinking…</span>}
+                          </div>
+                          {msg.role === 'assistant' && !msg.streaming && msg.content && (
+                            <button
+                              type="button"
+                              className="copy-btn"
+                              onClick={() => copyAnswer(msg.id, msg.content)}
+                              title="Copy response"
+                            >
+                              {copiedId === msg.id ? <><Check size={13} /> Copied</> : <><Copy size={13} /> Copy</>}
+                            </button>
+                          )}
                         </div>
-                        <div className="message-content">{msg.content || (msg.streaming ? <span className="dots">● ● ●</span> : '')}</div>
+
+                        <div className="message-content">
+                          {msg.role === 'assistant' ? (
+                            msg.content ? (
+                              <div className="markdown-body">
+                                <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                              </div>
+                            ) : (
+                              msg.streaming ? <span className="dots">● ● ●</span> : ''
+                            )
+                          ) : (
+                            msg.content
+                          )}
+                        </div>
+
                         {msg.sources?.length > 0 && (
                           <div className="sources">
                             <span className="source-title">SOURCES</span>
                             {msg.sources.map((s, i) => (
-                              <span className="source-chip" key={`${s.chunk_id || i}-${s.page}`}>
+                              <span
+                                className="source-chip"
+                                key={`${s.chunk_id || i}-${s.page}`}
+                                title={s.snippet || `Page ${s.page}`}
+                              >
                                 <FileText size={12} /> Page {s.page}
                               </span>
                             ))}
