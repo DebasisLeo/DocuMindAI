@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api'
 import {
   BrainCircuit, FileText, FileUp, Send, LogOut, Trash2,
-  LoaderCircle, CheckCircle2, AlertCircle, Plus, Sparkles, Camera, X, Pencil,
+  LoaderCircle, CheckCircle2, AlertCircle, Plus, Sparkles, Camera, X, Pencil, Menu,
 } from 'lucide-react'
 
 const TOKEN_KEY = 'documind_access_token'
@@ -317,7 +317,6 @@ function ProfileModal({ user, token, onClose, onUpdated }) {
     reader.onload = () => {
       const img = new Image()
       img.onload = () => {
-        // Resize avatar to max 256x256 JPEG so payload stays lightweight
         const maxSide = 256
         const scale = Math.min(1, maxSide / Math.max(img.width, img.height))
         const canvas = document.createElement('canvas')
@@ -359,11 +358,12 @@ function ProfileModal({ user, token, onClose, onUpdated }) {
 
   return (
     <div
+      className="modal-backdrop"
       onClick={onClose}
       style={{
         position: 'fixed',
         inset: 0,
-        background: 'rgba(0, 0, 0, 0.55)',
+        background: 'rgba(0, 0, 0, 0.65)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -372,7 +372,7 @@ function ProfileModal({ user, token, onClose, onUpdated }) {
       }}
     >
       <div
-        className="auth-card"
+        className="auth-card profile-modal-card"
         onClick={e => e.stopPropagation()}
         style={{ position: 'relative', width: '100%', maxWidth: '420px', margin: 0 }}
       >
@@ -389,6 +389,7 @@ function ProfileModal({ user, token, onClose, onUpdated }) {
             color: 'inherit',
             cursor: 'pointer',
             opacity: 0.7,
+            padding: '4px',
           }}
         >
           <X size={18} />
@@ -397,16 +398,16 @@ function ProfileModal({ user, token, onClose, onUpdated }) {
         <p className="eyebrow">ACCOUNT PROFILE</p>
         <h2 style={{ margin: '4px 0 16px' }}>Profile Summary</h2>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', marginBottom: '18px' }}>
+        <div className="profile-header-row" style={{ display: 'flex', alignItems: 'center', gap: '14px', marginBottom: '18px' }}>
           <UserAvatar user={{ ...user, full_name: fullName, avatar_url: avatarUrl }} size={60} />
           <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ fontWeight: 600, fontSize: '15px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            <div style={{ fontWeight: 600, fontSize: '15px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {fullName || user?.email?.split('@')[0]}
             </div>
-            <div className="muted" style={{ fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            <div className="muted" style={{ fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {user?.email}
             </div>
-            <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '8px' }}>
               <button
                 type="button"
                 onClick={() => photoInputRef.current?.click()}
@@ -492,6 +493,7 @@ function App() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY))
   const [user, setUser] = useState(null)
   const [profileOpen, setProfileOpen] = useState(false)
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [documents, setDocuments] = useState([])
   const [selected, setSelected] = useState(null)
   const [messages, setMessages] = useState([])
@@ -511,6 +513,7 @@ function App() {
     setToken(null)
     setUser(null)
     setProfileOpen(false)
+    setMobileMenuOpen(false)
     setDocuments([])
     setSelected(null)
     setMessages([])
@@ -536,7 +539,6 @@ function App() {
     loadDocuments()
   }, [token, loadDocuments, logout])
 
-  // Poll the RQ job to display actual indexing progress.
   useEffect(() => {
     if (!token || !activeJobId) return
     let stopped = false
@@ -567,7 +569,6 @@ function App() {
     }
   }, [token, activeJobId, loadDocuments])
 
-  // Refresh processing states while documents are being indexed.
   useEffect(() => {
     if (!token || !documents.some(d => ['queued', 'processing'].includes(d.status))) return
     const timer = setInterval(loadDocuments, 2500)
@@ -588,6 +589,7 @@ function App() {
 
   async function selectDocument(doc) {
     setSelected(doc)
+    setMobileMenuOpen(false)
     setError('')
     setNotice('')
     if (doc.status === 'completed') await loadHistory(doc.document_id)
@@ -603,6 +605,7 @@ function App() {
     const form = new FormData()
     form.append('file', file)
     setUploading(true)
+    setMobileMenuOpen(false)
     setError('')
     setNotice('Uploading PDF…')
     try {
@@ -704,11 +707,30 @@ function App() {
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
+      {mobileMenuOpen && (
+        <div
+          className="sidebar-overlay"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      <aside className={`sidebar ${mobileMenuOpen ? 'open' : ''}`}>
         <div className="sidebar-brand">
-          <span className="brand-mark small"><BrainCircuit size={20} /></span>
-          <span>DocuMind<span className="brand-ai"> AI</span></span>
+          <div className="sidebar-brand-left">
+            <span className="brand-mark small"><BrainCircuit size={20} /></span>
+            <span>DocuMind<span className="brand-ai"> AI</span></span>
+          </div>
+          <button
+            type="button"
+            className="mobile-close-btn"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Close sidebar"
+          >
+            <X size={19} />
+          </button>
         </div>
+
         <button className="new-doc" onClick={() => fileRef.current?.click()} disabled={uploading}>
           <Plus size={17} /> New document
         </button>
@@ -731,18 +753,17 @@ function App() {
         <div className="sidebar-bottom">
           <div
             className="user-chip"
-            onClick={() => setProfileOpen(true)}
+            onClick={() => {
+              setMobileMenuOpen(false)
+              setProfileOpen(true)
+            }}
             title="Edit profile name & photo"
             style={{ cursor: 'pointer' }}
           >
             <UserAvatar user={user} size={32} />
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ fontWeight: 600, fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {displayName}
-              </div>
-              <div style={{ fontSize: '11px', opacity: 0.72, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {user?.email || ''}
-              </div>
+            <div className="user-chip-info">
+              <div className="user-chip-name">{displayName}</div>
+              <div className="user-chip-email">{user?.email || ''}</div>
             </div>
             <Pencil size={13} style={{ opacity: 0.65, flexShrink: 0 }} />
           </div>
@@ -752,12 +773,22 @@ function App() {
 
       <main className="main-panel">
         <header className="topbar">
-          <div>
-            <span className="eyebrow">DOCUMENT WORKSPACE</span>
-            <h2>{current?.filename || 'Your PDF workspace'}</h2>
+          <div className="topbar-left">
+            <button
+              type="button"
+              className="mobile-menu-btn"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open menu"
+            >
+              <Menu size={20} />
+            </button>
+            <div className="topbar-title-wrap">
+              <span className="eyebrow">DOCUMENT WORKSPACE</span>
+              <h2>{current?.filename || 'Your PDF workspace'}</h2>
+            </div>
           </div>
           <div className="topbar-right">
-            <span className="secure-label"><span /> Private workspace</span>
+            <span className="secure-label"><span /> <b className="secure-text">Private workspace</b></span>
           </div>
         </header>
 
@@ -804,7 +835,7 @@ function App() {
             <section className="chat-area">
               {!messages.length ? (
                 <div className="chat-empty">
-                  <div className="doc-badge"><FileText size={19} />{current.filename}</div>
+                  <div className="doc-badge"><FileText size={19} /><span>{current.filename}</span></div>
                   <h2>Your document is ready.</h2>
                   <p>Ask a question about the PDF. Answers include source page references when available.</p>
                   <div className="suggestions">
