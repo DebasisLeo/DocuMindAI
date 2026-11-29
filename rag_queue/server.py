@@ -543,14 +543,15 @@ def history(
 @app.delete("/documents/{document_id}")
 def delete_document(document_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     doc = _owned_document(db, document_id, current_user.id)
-    if doc.status in ("queued", "processing"):
-        raise HTTPException(status_code=409, detail="Wait until PDF indexing finishes before deleting this document")
-    # Delete vectors and stored file before deleting the metadata row, so failures are visible and retryable.
+    # Remove any indexed vectors and stored PDF (ignore missing file if container restarted)
     try:
         delete_document_vectors(document_id, current_user.id)
-        delete_stored_pdf(doc.stored_path)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Document cleanup failed: {str(exc)[:300]}")
+        raise HTTPException(status_code=502, detail=f"Vector cleanup failed: {str(exc)[:300]}")
+    try:
+        delete_stored_pdf(doc.stored_path)
+    except Exception:
+        pass
     db.delete(doc)
     db.commit()
     return {"status": "deleted", "document_id": document_id}
