@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query,BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from starlette.background import BackgroundTask
@@ -143,7 +143,7 @@ def health():
 
 
 @app.post("/auth/register")
-def register(payload: RegisterPayload, db: Session = Depends(get_db)):
+def register(payload: RegisterPayload, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     email = payload.email.lower()
     existing = db.query(User).filter(User.email == email).first()
     if existing and existing.is_verified:
@@ -171,14 +171,13 @@ def register(payload: RegisterPayload, db: Session = Depends(get_db)):
         )
         db.add(user)
 
-    send_otp_email(email, otp, purpose="Email Verification")
     db.commit()
+    background_tasks.add_task(send_otp_email, email, otp, "Email Verification")
     return {
         "requires_verification": True,
         "email": email,
         "message": "Verification code sent to your email.",
     }
-
 
 @app.post("/auth/verify-email")
 def verify_email(payload: VerifyOtpPayload, db: Session = Depends(get_db)):
