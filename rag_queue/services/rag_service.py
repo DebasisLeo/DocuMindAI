@@ -19,7 +19,12 @@ from app.config import settings
 
 
 def get_qdrant_client() -> QdrantClient:
-    return QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key, check_compatibility=False)
+    return QdrantClient(
+        url=settings.qdrant_url,
+        api_key=settings.qdrant_api_key,
+        timeout=30,
+        check_compatibility=False,
+    )
 
 
 def get_embeddings() -> GoogleGenerativeAIEmbeddings:
@@ -27,7 +32,7 @@ def get_embeddings() -> GoogleGenerativeAIEmbeddings:
 
 
 def _with_retries(operation, attempts: int = 6):
-    """Retry transient and 429 rate-limit failures with quota-aware backoff."""
+    """Retry transient network resets and 429 rate-limit failures with backoff."""
     for attempt in range(attempts):
         try:
             return operation()
@@ -42,14 +47,18 @@ def _with_retries(operation, attempts: int = 6):
 
 
 def _ensure_collection(client: QdrantClient, vector_size: int) -> None:
-    if not client.collection_exists(settings.qdrant_collection):
+    exists = _with_retries(lambda: client.collection_exists(settings.qdrant_collection), attempts=4)
+    if not exists:
         try:
-            client.create_collection(
-                collection_name=settings.qdrant_collection,
-                vectors_config=models.VectorParams(size=vector_size, distance=models.Distance.COSINE),
+            _with_retries(
+                lambda: client.create_collection(
+                    collection_name=settings.qdrant_collection,
+                    vectors_config=models.VectorParams(size=vector_size, distance=models.Distance.COSINE),
+                ),
+                attempts=3,
             )
         except Exception:
-            if not client.collection_exists(settings.qdrant_collection):
+            if not _with_retries(lambda: client.collection_exists(settings.qdrant_collection), attempts=3):
                 raise
     for field in ("document_id", "owner_id"):
         try:
@@ -211,7 +220,10 @@ def index_pdf(
                 "source": source_filename or Path(pdf_path).name,
             }
             points.append(models.PointStruct(id=str(uuid.uuid4()), vector=vector, payload=payload))
-        client.upsert(collection_name=settings.qdrant_collection, points=points, wait=True)
+        _with_retries(
+            lambda pts=points: client.upsert(collection_name=settings.qdrant_collection, points=pts, wait=True),
+            attempts=4,
+        )
         indexed += len(points)
         del vectors, points
         gc.collect()
@@ -249,7 +261,7 @@ def retrieve_context(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Hybrid Search: fetch wider semantic candidates from Qdrant, then rerank with lexical keyword boost."""
     client = get_qdrant_client()
-    if not client.collection_exists(settings.qdrant_collection):
+    if not _with_retries(lambda: client.collection_exists(settings.qdrant_collection), attempts=3):
         return [], []
 
     doc_id_list = [document_ids] if isinstance(document_ids, str) else list(document_ids)
@@ -270,15 +282,18 @@ def retrieve_context(
     final_limit = custom_limit or (settings.retrieval_k if len(doc_id_list) == 1 else max(settings.retrieval_k * 2, 10))
     candidate_limit = min(final_limit * 3, 36)
 
-    result = client.query_points(
-        collection_name=settings.qdrant_collection,
-        query=vector,
-        query_filter=models.Filter(must=[
-            doc_condition,
-            models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)),
-        ]),
-        limit=candidate_limit,
-        with_payload=True,
+    result = _with_retries(
+        lambda: client.query_points(
+            collection_name=settings.qdrant_collection,
+            query=vector,
+            query_filter=models.Filter(must=[
+                doc_condition,
+                models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)),
+            ]),
+            limit=candidate_limit,
+            with_payload=True,
+        ),
+        attempts=4,
     )
 
     scored_points = []
@@ -507,14 +522,20 @@ def generate_podcast_script(document_ids: list[str], owner_id: str) -> list[dict
 
 
 def delete_document_vectors(document_id: str, owner_id: str) -> None:
-    client = get_qdrant_client()
-    if not client.collection_exists(settings.qdrant_collection):
-        return
-    client.delete(
-        collection_name=settings.qdrant_collection,
-        points_selector=models.FilterSelector(filter=models.Filter(must=[
-            models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id)),
-            models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)),
-        ])),
-        wait=True,
-    )
+    def _delete():
+        client = get_qdrant_client()
+        if not client.collection_exists(settings.qdrant_collection):
+            return
+        client.delete(
+            collection_name=settings.qdrant_collection,
+            points_selector=models.FilterSelector(filter=models.Filter(must=[
+                models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id)),
+                models.FieldCondition(key="owner_id", match=models.MatchValue(value=owner_id)),
+            ])),
+            wait=True,
+        )
+
+    try:
+        _with_retries(_delete, attempts=3)
+    except Exception:
+        pass
