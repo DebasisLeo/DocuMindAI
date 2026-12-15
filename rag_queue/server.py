@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query,BackgroundTasks
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from starlette.background import BackgroundTask
@@ -32,6 +32,7 @@ from services.rag_service import (
     generate_podcast_script,
     detect_smart_tools,
     run_smart_tool,
+    get_qdrant_client,
 )
 from services.storage_service import store_pdf, delete_stored_pdf, download_to_temp
 from services.email_service import generate_otp, send_otp_email
@@ -139,7 +140,14 @@ def health():
         queue_health = "ok"
     except Exception:
         queue_health = "unavailable"
-    return {"status": "ok", "queue": queue_health}
+
+    try:
+        get_qdrant_client().get_collections()
+        qdrant_health = "ok"
+    except Exception:
+        qdrant_health = "unavailable"
+
+    return {"status": "ok", "queue": queue_health, "qdrant": qdrant_health}
 
 
 @app.post("/auth/register")
@@ -179,6 +187,7 @@ def register(payload: RegisterPayload, background_tasks: BackgroundTasks, db: Se
         "message": "Verification code sent to your email.",
     }
 
+
 @app.post("/auth/verify-email")
 def verify_email(payload: VerifyOtpPayload, db: Session = Depends(get_db)):
     email = payload.email.lower()
@@ -202,7 +211,7 @@ def verify_email(payload: VerifyOtpPayload, db: Session = Depends(get_db)):
 
 
 @app.post("/auth/resend-otp")
-def resend_otp(payload: EmailOnlyPayload, db: Session = Depends(get_db)):
+def resend_otp(payload: EmailOnlyPayload, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     email = payload.email.lower()
     user = db.query(User).filter(User.email == email).first()
     if user is None:
@@ -213,8 +222,8 @@ def resend_otp(payload: EmailOnlyPayload, db: Session = Depends(get_db)):
     otp = generate_otp()
     user.otp_code = otp
     user.otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
-    send_otp_email(email, otp, purpose="Email Verification")
     db.commit()
+    background_tasks.add_task(send_otp_email, email, otp, "Email Verification")
     return {"message": "A new verification code has been sent to your email."}
 
 
@@ -229,15 +238,15 @@ def login(payload: AuthPayload, db: Session = Depends(get_db)):
 
 
 @app.post("/auth/forgot-password")
-def forgot_password(payload: EmailOnlyPayload, db: Session = Depends(get_db)):
+def forgot_password(payload: EmailOnlyPayload, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     email = payload.email.lower()
     user = db.query(User).filter(User.email == email).first()
     if user is not None:
         otp = generate_otp()
         user.otp_code = otp
         user.otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
-        send_otp_email(email, otp, purpose="Password Reset")
         db.commit()
+        background_tasks.add_task(send_otp_email, email, otp, "Password Reset")
     return {"message": "If an account exists with this email, a password reset code has been sent."}
 
 
