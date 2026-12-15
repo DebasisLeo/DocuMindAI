@@ -16,7 +16,6 @@ from rq.job import Job
 from rq.exceptions import NoSuchJobError
 from pypdf import PdfReader
 from io import BytesIO
-from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage
 
 from app.config import settings
@@ -33,6 +32,7 @@ from services.rag_service import (
     detect_smart_tools,
     run_smart_tool,
     get_qdrant_client,
+    _invoke_chat_with_fallback,
 )
 from services.storage_service import store_pdf, delete_stored_pdf, download_to_temp
 from services.email_service import generate_otp, send_otp_email
@@ -436,12 +436,13 @@ def chat_stream(
                 elif event["type"] == "token":
                     full_answer += event.get("content", "")
                 yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
-            stream_db.add(ChatMessage(
-                id=str(uuid.uuid4()), document_id=document_id, owner_id=owner_id,
-                role="assistant", content=full_answer,
-                sources_json=json.dumps(sources, ensure_ascii=False),
-            ))
-            stream_db.commit()
+            if full_answer.strip():
+                stream_db.add(ChatMessage(
+                    id=str(uuid.uuid4()), document_id=document_id, owner_id=owner_id,
+                    role="assistant", content=full_answer,
+                    sources_json=json.dumps(sources, ensure_ascii=False),
+                ))
+                stream_db.commit()
         except Exception as exc:
             stream_db.rollback()
             yield "data: " + json.dumps({"type": "error", "message": str(exc)[:500]}) + "\n\n"
@@ -511,15 +512,16 @@ def chat_multi_stream(
                 elif event["type"] == "token":
                     full_answer += event.get("content", "")
                 yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
-            stream_db.add(ChatMessage(
-                id=str(uuid.uuid4()),
-                document_id=primary_doc_id,
-                owner_id=owner_id,
-                role="assistant",
-                content=full_answer,
-                sources_json=json.dumps(sources, ensure_ascii=False),
-            ))
-            stream_db.commit()
+            if full_answer.strip():
+                stream_db.add(ChatMessage(
+                    id=str(uuid.uuid4()),
+                    document_id=primary_doc_id,
+                    owner_id=owner_id,
+                    role="assistant",
+                    content=full_answer,
+                    sources_json=json.dumps(sources, ensure_ascii=False),
+                ))
+                stream_db.commit()
         except Exception as exc:
             stream_db.rollback()
             yield "data: " + json.dumps({"type": "error", "message": str(exc)[:500]}) + "\n\n"
@@ -604,7 +606,6 @@ async def transcribe_audio(
     mime_type = file.content_type or "audio/webm"
     b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
 
-    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.0)
     message = HumanMessage(
         content=[
             {
@@ -618,7 +619,7 @@ async def transcribe_audio(
             },
         ]
     )
-    response = llm.invoke([message])
+    response = _invoke_chat_with_fallback([message], temperature=0.0, json_mode=False)
     text = response.content if isinstance(response.content, str) else str(response.content)
     return {"text": text.strip()}
 

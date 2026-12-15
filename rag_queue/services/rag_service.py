@@ -404,6 +404,43 @@ def stream_answer_question(
         "gemini-2.5-flash",
     ]))
 
+    last_exc: Exception | None = None
+    for model_name in models_to_try:
+        emitted_any = False
+        try:
+            llm = ChatGoogleGenerativeAI(model=model_name, temperature=0.2)
+            for chunk in llm.stream(messages):
+                content = chunk.content
+                if isinstance(content, list):
+                    parts = []
+                    for item in content:
+                        if isinstance(item, dict):
+                            parts.append(str(item.get("text", "")))
+                        elif isinstance(item, str):
+                            parts.append(item)
+                    content = "".join(parts)
+                if content:
+                    emitted_any = True
+                    yield {"type": "token", "content": str(content)}
+            if emitted_any:
+                yield {"type": "done"}
+                return
+        except Exception as exc:
+            last_exc = exc
+            err_text = str(exc)
+            if not emitted_any and any(code in err_text for code in ("503", "UNAVAILABLE", "overloaded", "404", "NOT_FOUND", "429")):
+                time.sleep(1.5)
+                continue
+            raise
+
+    fallback_msg = (
+        f"AI model is temporarily busy ({str(last_exc)[:120]}). Please try sending your question again."
+        if last_exc
+        else "Could not generate an answer right now. Please try again."
+    )
+    yield {"type": "token", "content": fallback_msg}
+    yield {"type": "done"}
+
 
 def detect_smart_tools(document_ids: list[str], owner_id: str) -> dict[str, Any]:
     """Classify the uploaded PDF(s) and return only the context-appropriate Smart Tools."""
