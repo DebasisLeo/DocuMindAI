@@ -32,7 +32,7 @@ def get_embeddings() -> GoogleGenerativeAIEmbeddings:
 
 
 def _with_retries(operation, attempts: int = 6):
-    """Retry transient network resets and 429 rate-limit failures with backoff."""
+    """Retry transient network resets, 503 overload, and 429 rate-limit failures with backoff."""
     for attempt in range(attempts):
         try:
             return operation()
@@ -42,8 +42,32 @@ def _with_retries(operation, attempts: int = 6):
             err_text = str(exc)
             if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text or "quota" in err_text.lower():
                 time.sleep(62)
+            elif "503" in err_text or "UNAVAILABLE" in err_text or "overloaded" in err_text.lower():
+                time.sleep(min(4 * (attempt + 1), 20))
             else:
                 time.sleep(min(2 ** (attempt + 1), 15))
+
+
+def _invoke_chat_with_fallback(messages, temperature: float = 0.2, json_mode: bool = False):
+    """Invoke primary Gemini model with retries, falling back to gemini-2.0-flash on 503 overload."""
+    kwargs = {"response_mime_type": "application/json"} if json_mode else {}
+    primary_llm = ChatGoogleGenerativeAI(
+        model=settings.gemini_chat_model,
+        temperature=temperature,
+        model_kwargs=kwargs,
+    )
+    try:
+        return _with_retries(lambda: primary_llm.invoke(messages), attempts=3)
+    except Exception as exc:
+        err_text = str(exc)
+        if ("503" in err_text or "UNAVAILABLE" in err_text or "overloaded" in err_text.lower()) and settings.gemini_chat_model != "gemini-2.0-flash":
+            fallback_llm = ChatGoogleGenerativeAI(
+                model="gemini-2.0-flash",
+                temperature=temperature,
+                model_kwargs=kwargs,
+            )
+            return _with_retries(lambda: fallback_llm.invoke(messages), attempts=3)
+        raise
 
 
 def _ensure_collection(client: QdrantClient, vector_size: int) -> None:
@@ -123,11 +147,6 @@ def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
     del pdf_bytes
     gc.collect()
 
-    llm = ChatGoogleGenerativeAI(
-        model=settings.gemini_chat_model,
-        temperature=0.0,
-        model_kwargs={"response_mime_type": "application/json"},
-    )
     prompt = (
         "Perform accurate OCR on every page of this scanned PDF document (preserve Bangla, English, or any language text). "
         "Return ONLY a valid JSON array of objects with double-quoted keys. "
@@ -140,7 +159,7 @@ def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
         ]
     )
     del b64_pdf
-    response = _with_retries(lambda: llm.invoke([msg]))
+    response = _invoke_chat_with_fallback([msg], temperature=0.0, json_mode=True)
     del msg
     gc.collect()
 
@@ -352,8 +371,7 @@ def answer_question(query: str, document_id: str, owner_id: str, history: list[d
     sources, context = retrieve_context(query, document_id, owner_id, history)
     if not context:
         return {"answer": "I could not find relevant information in this PDF.", "sources": []}
-    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.2)
-    response = llm.invoke(_build_messages(query, context, history, is_multi=False))
+    response = _invoke_chat_with_fallback(_build_messages(query, context, history, is_multi=False), temperature=0.2)
     content = response.content
     if isinstance(content, list):
         content = "\n".join(str(item.get("text", item)) if isinstance(item, dict) else str(item) for item in content)
@@ -373,14 +391,36 @@ def stream_answer_question(
         yield {"type": "token", "content": "I could not find relevant information in the selected PDFs."}
         yield {"type": "done"}
         return
-    llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.2)
-    for chunk in llm.stream(_build_messages(query, context, history, is_multi=is_multi)):
-        content = chunk.content
-        if isinstance(content, list):
-            content = "".join(str(item.get("text", item)) if isinstance(item, dict) else str(item) for item in content)
-        if content:
-            yield {"type": "token", "content": str(content)}
-    yield {"type": "done"}
+
+    messages = _build_messages(query, context, history, is_multi=is_multi)
+    models_to_try = [settings.gemini_chat_model]
+    if settings.gemini_chat_model != "gemini-2.0-flash":
+        models_to_try.append("gemini-2.0-flash")
+
+    last_exc: Exception | None = None
+    for model_name in models_to_try:
+        emitted_any = False
+        try:
+            llm = ChatGoogleGenerativeAI(model=model_name, temperature=0.2)
+            for chunk in llm.stream(messages):
+                content = chunk.content
+                if isinstance(content, list):
+                    content = "".join(str(item.get("text", item)) if isinstance(item, dict) else str(item) for item in content)
+                if content:
+                    emitted_any = True
+                    yield {"type": "token", "content": str(content)}
+            yield {"type": "done"}
+            return
+        except Exception as exc:
+            last_exc = exc
+            err_text = str(exc)
+            if not emitted_any and ("503" in err_text or "UNAVAILABLE" in err_text or "overloaded" in err_text.lower()):
+                time.sleep(2)
+                continue
+            raise
+
+    if last_exc:
+        raise last_exc
 
 
 def detect_smart_tools(document_ids: list[str], owner_id: str) -> dict[str, Any]:
@@ -407,12 +447,7 @@ def detect_smart_tools(document_ids: list[str], owner_id: str) -> dict[str, Any]
             "\"recommended_tools\" (array of 2 to 4 relevant tool IDs from the list above).\n\n"
             "PDF EXCERPTS:\n" + "\n\n".join(context[:6])
         )
-        llm = ChatGoogleGenerativeAI(
-            model=settings.gemini_chat_model,
-            temperature=0.1,
-            model_kwargs={"response_mime_type": "application/json"},
-        )
-        response = llm.invoke([("human", prompt)])
+        response = _invoke_chat_with_fallback([("human", prompt)], temperature=0.1, json_mode=True)
         parsed = _parse_llm_json(response.content)
         allowed = {"mind_map", "action_items", "devils_advocate", "blind_spot"}
         tools = [t for t in parsed.get("recommended_tools", []) if t in allowed]
@@ -438,11 +473,6 @@ def run_smart_tool(tool_id: str, document_ids: list[str], owner_id: str) -> dict
         raise ValueError("No readable context found in the selected PDFs.")
 
     context_blob = "\n\n".join(context)
-    llm = ChatGoogleGenerativeAI(
-        model=settings.gemini_chat_model,
-        temperature=0.2,
-        model_kwargs={"response_mime_type": "application/json"},
-    )
 
     if tool_id == "mind_map":
         prompt = (
@@ -478,7 +508,7 @@ def run_smart_tool(tool_id: str, document_ids: list[str], owner_id: str) -> dict
     else:
         raise ValueError(f"Unknown smart tool: {tool_id}")
 
-    response = llm.invoke([("human", prompt)])
+    response = _invoke_chat_with_fallback([("human", prompt)], temperature=0.2, json_mode=True)
     data = _parse_llm_json(response.content)
     return {"tool_id": tool_id, "data": data, "sources": sources[:6]}
 
@@ -504,12 +534,7 @@ def generate_podcast_script(document_ids: list[str], owner_id: str) -> list[dict
         "- Base all facts strictly on the provided PDF context.\n\n"
         "PDF CONTEXT:\n" + "\n\n".join(context)
     )
-    llm = ChatGoogleGenerativeAI(
-        model=settings.gemini_chat_model,
-        temperature=0.4,
-        model_kwargs={"response_mime_type": "application/json"},
-    )
-    response = llm.invoke([("human", prompt)])
+    response = _invoke_chat_with_fallback([("human", prompt)], temperature=0.4, json_mode=True)
     turns = _parse_llm_json(response.content)
     dialogue = []
     for item in turns:
