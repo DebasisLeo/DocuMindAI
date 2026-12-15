@@ -344,33 +344,32 @@ def stream_answer_question(
 
 def detect_smart_tools(document_ids: list[str], owner_id: str) -> dict[str, Any]:
     """Classify the uploaded PDF(s) and return only the context-appropriate Smart Tools."""
-    _, context = retrieve_context(
-        query="Document title, purpose, table of contents, dates, deadlines, tasks, arguments, methodology, concepts",
-        document_ids=document_ids,
-        owner_id=owner_id,
-        custom_limit=8,
-    )
-    if not context:
-        return {"doc_type": "General Document", "recommended_tools": ["blind_spot"]}
-
-    prompt = (
-        "Analyze these PDF excerpts and classify what kind of document(s) they are, then select ONLY the tools that truly make sense for this content.\n"
-        "Available tool IDs:\n"
-        '- "mind_map": Best for textbooks, research papers, technical guides, history, or multi-concept study material.\n'
-        '- "action_items": Best for syllabi, meeting notes, project proposals, schedules, assignments, or manuals with tasks/dates.\n'
-        '- "devils_advocate": Best for research papers, business plans, legal contracts, essays, or persuasive proposals with arguments/claims.\n'
-        '- "blind_spot": Best for reports, proposals, CVs, study notes, or analyses where missing information or gaps matter.\n\n'
-        'Return ONLY valid JSON with double-quoted keys: {"doc_type": "Academic Research Paper", "recommended_tools": ["mind_map", "devils_advocate", "blind_spot"]}\n\n'
-        "PDF EXCERPTS:\n" + "\n\n".join(context[:6])
-    )
-    llm = ChatGoogleGenerativeAI(
-        model=settings.gemini_chat_model,
-        temperature=0.1,
-        model_kwargs={"response_mime_type": "application/json"},
-    )
-    response = llm.invoke([("human", prompt)])
     try:
-        parsed = _parse_llm_json(response.content)
+        _, context = retrieve_context(
+            query="Document title, purpose, table of contents, dates, deadlines, tasks, arguments, methodology, concepts",
+            document_ids=document_ids,
+            owner_id=owner_id,
+            custom_limit=8,
+        )
+        if not context:
+            return {"doc_type": "Document Workspace", "recommended_tools": ["mind_map", "blind_spot"]}
+
+        prompt = (
+            "Analyze these PDF excerpts and classify what kind of document(s) they are, then select ONLY the tools that truly make sense for this content.\n"
+            "Available tool IDs:\n"
+            "- \"mind_map\": Best for textbooks, research papers, technical guides, history, or multi-concept study material.\n"
+            "- \"action_items\": Best for syllabi, meeting notes, project proposals, schedules, assignments, or manuals with tasks/dates.\n"
+            "- \"devils_advocate\": Best for research papers, business plans, legal contracts, essays, or persuasive proposals with arguments/claims.\n"
+            "- \"blind_spot\": Best for reports, proposals, CVs, study notes, or analyses where missing information or gaps matter.\n\n"
+            "Return ONLY valid JSON with keys:\n"
+            "\"doc_type\" (short 2-4 word category like \"Academic Research Paper\" or \"Course Syllabus\") and "
+            "\"recommended_tools\" (array of 2 to 4 relevant tool IDs from the list above).\n\n"
+            "PDF EXCERPTS:\n" + "\n\n".join(context[:6])
+        )
+        llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.1)
+        response = llm.invoke([("human", prompt)])
+        raw = response.content if isinstance(response.content, str) else str(response.content)
+        parsed = json.loads(_strip_json_fences(raw))
         allowed = {"mind_map", "action_items", "devils_advocate", "blind_spot"}
         tools = [t for t in parsed.get("recommended_tools", []) if t in allowed]
         if not tools:
