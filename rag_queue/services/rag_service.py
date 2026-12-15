@@ -1,5 +1,6 @@
 import ast
 import base64
+import gc
 import json
 import re
 import uuid
@@ -7,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from langchain_community.document_loaders import PyPDFLoader
+from pypdf import PdfReader
 from langchain_core.documents import Document as LCDocument
 from langchain_core.messages import HumanMessage
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -110,6 +111,9 @@ def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
         raise ValueError("Scanned PDF exceeds 20 MB limit for Vision OCR.")
 
     b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
+    del pdf_bytes
+    gc.collect()
+
     llm = ChatGoogleGenerativeAI(
         model=settings.gemini_chat_model,
         temperature=0.0,
@@ -126,7 +130,11 @@ def _ocr_scanned_pdf_with_gemini(pdf_path: str) -> list[LCDocument]:
             {"type": "media", "data": b64_pdf, "mime_type": "application/pdf"},
         ]
     )
+    del b64_pdf
     response = _with_retries(lambda: llm.invoke([msg]))
+    del msg
+    gc.collect()
+
     pages_data = _parse_llm_json(response.content)
     ocr_docs: list[LCDocument] = []
     for item in pages_data:
@@ -148,16 +156,27 @@ def index_pdf(
     progress: Callable[[int, int], None] | None = None,
     source_filename: str | None = None,
 ) -> int:
-    docs = PyPDFLoader(pdf_path).load()
+    reader = PdfReader(pdf_path)
+    docs = [
+        LCDocument(page_content=page.extract_text() or "", metadata={"page": i})
+        for i, page in enumerate(reader.pages)
+    ]
+    del reader
+    gc.collect()
+
     effective_chunk_size = max(settings.chunk_size, 2000)
     splitter = RecursiveCharacterTextSplitter(chunk_size=effective_chunk_size, chunk_overlap=settings.chunk_overlap)
     chunks = splitter.split_documents(docs)
+    del docs
+    gc.collect()
 
     if not chunks:
         if progress:
             progress(1, 10)
         ocr_docs = _ocr_scanned_pdf_with_gemini(pdf_path)
         chunks = splitter.split_documents(ocr_docs)
+        del ocr_docs
+        gc.collect()
 
     if not chunks:
         raise ValueError("No readable text could be extracted even after OCR.")
@@ -166,9 +185,13 @@ def index_pdf(
     client = get_qdrant_client()
     delete_document_vectors(document_id, owner_id)
 
-    batch_size = min(max(1, settings.embedding_batch_size), 10)
+    # Keep batch size small (<= 5) to protect Render's 512 MB RAM and Gemini 30k TPM quota
+    batch_size = min(max(1, settings.embedding_batch_size), 5)
     batches = [chunks[i:i + batch_size] for i in range(0, len(chunks), batch_size)]
     total = len(chunks)
+    del chunks
+    gc.collect()
+
     indexed = 0
     collection_ready = False
 
@@ -190,11 +213,14 @@ def index_pdf(
             points.append(models.PointStruct(id=str(uuid.uuid4()), vector=vector, payload=payload))
         client.upsert(collection_name=settings.qdrant_collection, points=points, wait=True)
         indexed += len(points)
+        del vectors, points
+        gc.collect()
+
         if progress:
             progress(indexed, total)
 
-        if idx < len(batches) - 1 and total > 25:
-            time.sleep(8)
+        if idx < len(batches) - 1 and total > 15:
+            time.sleep(5)
 
     return indexed
 
@@ -366,10 +392,13 @@ def detect_smart_tools(document_ids: list[str], owner_id: str) -> dict[str, Any]
             "\"recommended_tools\" (array of 2 to 4 relevant tool IDs from the list above).\n\n"
             "PDF EXCERPTS:\n" + "\n\n".join(context[:6])
         )
-        llm = ChatGoogleGenerativeAI(model=settings.gemini_chat_model, temperature=0.1)
+        llm = ChatGoogleGenerativeAI(
+            model=settings.gemini_chat_model,
+            temperature=0.1,
+            model_kwargs={"response_mime_type": "application/json"},
+        )
         response = llm.invoke([("human", prompt)])
-        raw = response.content if isinstance(response.content, str) else str(response.content)
-        parsed = json.loads(_strip_json_fences(raw))
+        parsed = _parse_llm_json(response.content)
         allowed = {"mind_map", "action_items", "devils_advocate", "blind_spot"}
         tools = [t for t in parsed.get("recommended_tools", []) if t in allowed]
         if not tools:
