@@ -49,12 +49,12 @@ def _with_retries(operation, attempts: int = 6):
 
 
 def _invoke_chat_with_fallback(messages, temperature: float = 0.2, json_mode: bool = False):
-    """Invoke primary Gemini model with retries, falling back to stable 2.5 models on 503 overload."""
+    """Invoke primary Gemini model with retries, falling back across active Gemini models on 503/404."""
     kwargs = {"response_mime_type": "application/json"} if json_mode else {}
     candidates = list(dict.fromkeys([
         settings.gemini_chat_model,
+        "gemini-3.5-flash-lite",
         "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
     ]))
     last_exc: Exception | None = None
     for model_name in candidates:
@@ -68,7 +68,7 @@ def _invoke_chat_with_fallback(messages, temperature: float = 0.2, json_mode: bo
         except Exception as exc:
             last_exc = exc
             err_text = str(exc)
-            if "503" in err_text or "UNAVAILABLE" in err_text or "overloaded" in err_text.lower() or "404" in err_text:
+            if "503" in err_text or "UNAVAILABLE" in err_text or "overloaded" in err_text.lower() or "404" in err_text or "NOT_FOUND" in err_text:
                 continue
             raise
     if last_exc:
@@ -400,34 +400,9 @@ def stream_answer_question(
     messages = _build_messages(query, context, history, is_multi=is_multi)
     models_to_try = list(dict.fromkeys([
         settings.gemini_chat_model,
+        "gemini-3.5-flash-lite",
         "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
     ]))
-
-    last_exc: Exception | None = None
-    for model_name in models_to_try:
-        emitted_any = False
-        try:
-            llm = ChatGoogleGenerativeAI(model=model_name, temperature=0.2)
-            for chunk in llm.stream(messages):
-                content = chunk.content
-                if isinstance(content, list):
-                    content = "".join(str(item.get("text", item)) if isinstance(item, dict) else str(item) for item in content)
-                if content:
-                    emitted_any = True
-                    yield {"type": "token", "content": str(content)}
-            yield {"type": "done"}
-            return
-        except Exception as exc:
-            last_exc = exc
-            err_text = str(exc)
-            if not emitted_any and ("503" in err_text or "UNAVAILABLE" in err_text or "overloaded" in err_text.lower() or "404" in err_text):
-                time.sleep(2)
-                continue
-            raise
-
-    if last_exc:
-        raise last_exc
 
 
 def detect_smart_tools(document_ids: list[str], owner_id: str) -> dict[str, Any]:
